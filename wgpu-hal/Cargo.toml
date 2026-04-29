@@ -95,6 +95,7 @@ vulkan = [
     "dep:libc",
     "dep:libloading",
     "dep:log",
+    "dep:ndk-sys",
     "dep:ordered-float",
     "dep:profiling",
     "dep:smallvec",

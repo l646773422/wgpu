@@ -691,7 +691,6 @@ impl super::Device {
         }
     }
 
-    #[cfg(windows)]
     fn find_memory_type_index(
         &self,
         type_bits_req: u32,
@@ -836,6 +835,206 @@ impl super::Device {
 
         unsafe { self.shared.raw.bind_image_memory(image.raw, memory, 0) }
             .map_err(super::map_host_device_oom_err)?;
+
+        if let Some(label) = desc.label {
+            unsafe { self.shared.set_object_name(image.raw, label) };
+        }
+
+        self.counters.textures.add(1);
+
+        Ok(super::Texture {
+            raw: image.raw,
+            drop_guard: None,
+            external_memory: Some(memory),
+            block: None,
+            usage: desc.usage,
+            format: desc.format,
+            raw_flags: image.raw_flags,
+            copy_size: image.copy_size,
+            view_formats: image.view_formats,
+        })
+    }
+
+    /// # Safety
+    ///
+    /// - Vulkan (with VK_ANDROID_external_memory_android_hardware_buffer)
+    /// - The `ahardware_buffer` must be valid and match `desc`
+    #[cfg(target_os = "android")]
+    pub unsafe fn supports_android_hardware_buffer_texture_format(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+        format: wgt::TextureFormat,
+    ) -> Result<bool, crate::DeviceError> {
+        if ahardware_buffer.is_null() {
+            return Ok(false);
+        }
+        if !self
+            .enabled_device_extensions()
+            .contains(&ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            return Ok(false);
+        }
+
+        let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
+            &self.shared.instance.raw,
+            &self.shared.raw,
+        );
+
+        let mut format_properties = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+        let mut hardware_buffer_properties = vk::AndroidHardwareBufferPropertiesANDROID::default()
+            .push_next(&mut format_properties);
+        unsafe {
+            ahb_loader.get_android_hardware_buffer_properties(
+                ahardware_buffer.cast(),
+                &mut hardware_buffer_properties,
+            )
+        }
+        .map_err(super::map_host_device_oom_err)?;
+
+        let expected_format = self.shared.private_caps.map_texture_format(format);
+        Ok(format_properties.external_format == 0 && format_properties.format == expected_format)
+    }
+
+    /// # Safety
+    ///
+    /// - Vulkan (with VK_ANDROID_external_memory_android_hardware_buffer)
+    /// - The `ahardware_buffer` must be valid and match `desc`
+    #[cfg(target_os = "android")]
+    pub unsafe fn texture_from_android_hardware_buffer(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+        desc: &crate::TextureDescriptor,
+    ) -> Result<super::Texture, crate::DeviceError> {
+        if ahardware_buffer.is_null() {
+            log::error!("Android AHB import received a null hardware buffer pointer");
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if desc.dimension != wgt::TextureDimension::D2
+            || desc.mip_level_count != 1
+            || desc.sample_count != 1
+        {
+            log::error!(
+                "Android AHB import requires a 2D, single-mip, single-sample texture descriptor"
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if desc.format != wgt::TextureFormat::NV12 {
+            log::error!(
+                "Android AHB import currently only supports NV12 descriptors, got {:?}",
+                desc.format
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if !self
+            .enabled_device_extensions()
+            .contains(&ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            log::error!(
+                "Vulkan device did not enable VK_ANDROID_external_memory_android_hardware_buffer"
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
+            &self.shared.instance.raw,
+            &self.shared.raw,
+        );
+
+        let mut format_properties = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+        let mut hardware_buffer_properties = vk::AndroidHardwareBufferPropertiesANDROID::default()
+            .push_next(&mut format_properties);
+        unsafe {
+            ahb_loader.get_android_hardware_buffer_properties(
+                ahardware_buffer.cast(),
+                &mut hardware_buffer_properties,
+            )
+        }
+        .map_err(super::map_host_device_oom_err)?;
+
+        let allocation_size = hardware_buffer_properties.allocation_size;
+        let hardware_buffer_memory_type_bits = hardware_buffer_properties.memory_type_bits;
+        let actual_format = format_properties.format;
+        let external_format = format_properties.external_format;
+
+        let expected_format = self.shared.private_caps.map_texture_format(desc.format);
+        if external_format != 0 || actual_format != expected_format {
+            log::error!(
+                "Android AHB import requires a concrete Vulkan NV12 format, got format={:?} external_format={}",
+                actual_format,
+                external_format
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        log::info!(
+            "Android AHB import properties: allocation_size={} memory_type_bits={:#x} format={:?}",
+            allocation_size,
+            hardware_buffer_memory_type_bits,
+            actual_format
+        );
+
+        let mut external_memory_image_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let image = match self.create_image_without_memory(desc, Some(&mut external_memory_image_info)) {
+            Ok(image) => image,
+            Err(err) => {
+                log::error!(
+                    "Android AHB import failed to create the external-memory image: {:?}",
+                    err
+                );
+                return Err(err);
+            }
+        };
+
+        let memory_type_bits = image.requirements.memory_type_bits & hardware_buffer_memory_type_bits;
+        log::info!(
+            "Android AHB import image requirements: memory_type_bits={:#x} intersection={:#x}",
+            image.requirements.memory_type_bits,
+            memory_type_bits
+        );
+        let memory_type_index = self
+            .find_memory_type_index(memory_type_bits, vk::MemoryPropertyFlags::empty())
+            .ok_or_else(|| {
+                log::error!(
+                    "Android AHB import could not find a compatible memory type for bits {:#x}",
+                    memory_type_bits
+                );
+                crate::DeviceError::ResourceCreationFailed
+            });
+        let memory_type_index = match memory_type_index {
+            Ok(memory_type_index) => memory_type_index,
+            Err(err) => {
+                unsafe { self.shared.raw.destroy_image(image.raw, None) };
+                return Err(err);
+            }
+        };
+
+        let mut dedicated_allocate_info =
+            vk::MemoryDedicatedAllocateInfo::default().image(image.raw);
+        let mut import_memory_info = vk::ImportAndroidHardwareBufferInfoANDROID::default()
+            .buffer(ahardware_buffer.cast());
+        let memory_allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(allocation_size)
+            .memory_type_index(memory_type_index as _)
+            .push_next(&mut dedicated_allocate_info)
+            .push_next(&mut import_memory_info);
+        let memory = match unsafe { self.shared.raw.allocate_memory(&memory_allocate_info, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                log::error!("Android AHB import vkAllocateMemory failed: {:?}", err);
+                unsafe { self.shared.raw.destroy_image(image.raw, None) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        if let Err(err) = unsafe { self.shared.raw.bind_image_memory(image.raw, memory, 0) } {
+            log::error!("Android AHB import bind_image_memory failed: {:?}", err);
+            unsafe {
+                self.shared.raw.free_memory(memory, None);
+                self.shared.raw.destroy_image(image.raw, None);
+            }
+            return Err(super::map_host_device_oom_err(err));
+        }
 
         if let Some(label) = desc.label {
             unsafe { self.shared.set_object_name(image.raw, label) };

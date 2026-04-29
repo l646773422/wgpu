@@ -5,6 +5,9 @@ use parking_lot::Mutex;
 
 use super::conv;
 
+const ANDROID_EXTERNAL_MEMORY_AHB_EXTENSION: &CStr =
+    c"VK_ANDROID_external_memory_android_hardware_buffer";
+
 fn depth_stencil_required_flags() -> vk::FormatFeatureFlags {
     vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
 }
@@ -150,6 +153,9 @@ impl PhysicalDeviceFeatures {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.multiview {
+            info = info.push_next(feature);
+        }
+        if let Some(ref mut feature) = self.sampler_ycbcr_conversion {
             info = info.push_next(feature);
         }
         if let Some(ref mut feature) = self.astc_hdr {
@@ -381,7 +387,10 @@ impl PhysicalDeviceFeatures {
                 || enabled_extensions.contains(&khr::sampler_ycbcr_conversion::NAME)
             {
                 Some(
-                    vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default(), // .sampler_ycbcr_conversion(requested_features.contains(wgt::Features::TEXTURE_FORMAT_NV12))
+                    vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+                        .sampler_ycbcr_conversion(
+                            requested_features.contains(wgt::Features::TEXTURE_FORMAT_NV12),
+                        ),
                 )
             } else {
                 None
@@ -1051,6 +1060,11 @@ impl PhysicalDeviceProperties {
         // Optional `VK_KHR_external_memory_win32`
         if self.supports_extension(khr::external_memory_win32::NAME) {
             extensions.push(khr::external_memory_win32::NAME);
+        }
+
+        // Optional `VK_ANDROID_external_memory_android_hardware_buffer`
+        if self.supports_extension(ANDROID_EXTERNAL_MEMORY_AHB_EXTENSION) {
+            extensions.push(ANDROID_EXTERNAL_MEMORY_AHB_EXTENSION);
         }
 
         // Optional `VK_KHR_external_memory_fd`
@@ -2656,4 +2670,114 @@ fn is_intel_igpu_outdated_for_robustness2(
         );
     }
     is_outdated
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+
+    use ash::{khr, vk};
+
+    use super::{PhysicalDeviceFeatures, PhysicalDeviceProperties};
+    use crate::vulkan::PrivateCapabilities;
+
+    const ANDROID_AHB_EXTENSION: &CStr = c"VK_ANDROID_external_memory_android_hardware_buffer";
+
+    fn extension_properties(name: &'static CStr) -> vk::ExtensionProperties {
+        let mut properties = vk::ExtensionProperties::default();
+        let bytes = name.to_bytes_with_nul();
+        assert!(bytes.len() <= properties.extension_name.len());
+        for (dst, src) in properties.extension_name.iter_mut().zip(bytes.iter().copied()) {
+            *dst = src as i8;
+        }
+        properties
+    }
+
+    fn test_capabilities(
+        device_api_version: u32,
+        supported_extensions: &[&'static CStr],
+    ) -> PhysicalDeviceProperties {
+        PhysicalDeviceProperties {
+            supported_extensions: supported_extensions
+                .iter()
+                .map(|&name| extension_properties(name))
+                .collect(),
+            properties: vk::PhysicalDeviceProperties::default(),
+            maintenance_3: None,
+            descriptor_indexing: None,
+            acceleration_structure: None,
+            driver: None,
+            subgroup: None,
+            subgroup_size_control: None,
+            robustness2: None,
+            _mesh_shader: None,
+            device_api_version,
+        }
+    }
+
+    fn minimal_private_caps() -> PrivateCapabilities {
+        PrivateCapabilities {
+            flip_y_requires_shift: false,
+            imageless_framebuffers: false,
+            image_view_usage: false,
+            timeline_semaphores: false,
+            texture_d24: false,
+            texture_d24_s8: false,
+            texture_s8: false,
+            can_present: false,
+            non_coherent_map_mask: 0,
+            robust_buffer_access: false,
+            robust_image_access: false,
+            robust_buffer_access2: false,
+            robust_image_access2: false,
+            zero_initialize_workgroup_memory: false,
+            image_format_list: false,
+            maximum_samplers: 0,
+        }
+    }
+
+    #[test]
+    fn android_ahb_required_extensions_include_android_external_memory_when_supported() {
+        let capabilities = test_capabilities(
+            vk::API_VERSION_1_0,
+            &[
+                khr::maintenance1::NAME,
+                khr::maintenance2::NAME,
+                khr::maintenance3::NAME,
+                khr::sampler_ycbcr_conversion::NAME,
+                ANDROID_AHB_EXTENSION,
+            ],
+        );
+
+        let extensions = capabilities.get_required_extensions(wgt::Features::TEXTURE_FORMAT_NV12);
+
+        assert!(
+            extensions.contains(&ANDROID_AHB_EXTENSION),
+            "expected Android AHB external-memory extension when NV12 is requested and the adapter advertises support"
+        );
+    }
+
+    #[test]
+    fn android_ahb_requested_nv12_enables_sampler_ycbcr_feature() {
+        let capabilities =
+            test_capabilities(vk::API_VERSION_1_0, &[khr::sampler_ycbcr_conversion::NAME]);
+
+        let features = PhysicalDeviceFeatures::from_extensions_and_requested_features(
+            &capabilities,
+            &PhysicalDeviceFeatures::default(),
+            &[khr::sampler_ycbcr_conversion::NAME],
+            wgt::Features::TEXTURE_FORMAT_NV12,
+            wgt::DownlevelFlags::empty(),
+            &minimal_private_caps(),
+        );
+
+        assert_eq!(
+            features
+                .sampler_ycbcr_conversion
+                .expect("expected sampler_ycbcr_conversion feature struct")
+                .sampler_ycbcr_conversion,
+            vk::TRUE,
+            "expected TEXTURE_FORMAT_NV12 requests to enable sampler_ycbcr_conversion on the Vulkan device"
+        );
+    }
 }
