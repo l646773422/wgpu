@@ -1,4 +1,5 @@
 use std::{
+    boxed::Box,
     borrow::{Cow, ToOwned as _},
     collections::BTreeMap,
     ffi::{CStr, CString},
@@ -893,6 +894,1070 @@ impl super::Device {
 
         let expected_format = self.shared.private_caps.map_texture_format(format);
         Ok(format_properties.external_format == 0 && format_properties.format == expected_format)
+    }
+
+    /// External-format Android `AHardwareBuffer` import. This path is used by
+    /// production Android players (Filament, ExoPlayer's Vulkan output, Skia,
+    /// Dawn) on devices whose `MediaCodec` `Y8Cb8Cr8_420` buffers report
+    /// `external_format != 0` and `format == VK_FORMAT_UNDEFINED` (Adreno,
+    /// most Mali, PowerVR).
+    ///
+    /// Returns the raw Vulkan handles plus a `VkSamplerYcbcrConversion` built
+    /// from the driver-suggested ycbcr parameters. Callers own the lifetime
+    /// of all three handles and must call
+    /// `destroy_android_external_format_import` to release them.
+    ///
+    /// # Safety
+    ///
+    /// - Vulkan with `VK_ANDROID_external_memory_android_hardware_buffer` and
+    ///   `samplerYcbcrConversion` enabled.
+    /// - The `ahardware_buffer` must be valid for the duration of the import
+    ///   call and have width / height equal to the values supplied here.
+    #[cfg(target_os = "android")]
+    pub unsafe fn texture_from_android_hardware_buffer_external_format(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+        width: u32,
+        height: u32,
+        label: Option<&str>,
+    ) -> Result<super::AndroidExternalFormatImport, crate::DeviceError> {
+        if ahardware_buffer.is_null() {
+            log::error!("Android external-format AHB import received a null buffer");
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if width == 0 || height == 0 {
+            log::error!(
+                "Android external-format AHB import requires non-zero dimensions, got {}x{}",
+                width,
+                height
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if !self
+            .enabled_device_extensions()
+            .contains(&ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            log::error!(
+                "Vulkan device did not enable VK_ANDROID_external_memory_android_hardware_buffer"
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
+            &self.shared.instance.raw,
+            &self.shared.raw,
+        );
+
+        let mut format_properties = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+        let mut hardware_buffer_properties = vk::AndroidHardwareBufferPropertiesANDROID::default()
+            .push_next(&mut format_properties);
+        unsafe {
+            ahb_loader.get_android_hardware_buffer_properties(
+                ahardware_buffer.cast(),
+                &mut hardware_buffer_properties,
+            )
+        }
+        .map_err(super::map_host_device_oom_err)?;
+
+        let allocation_size = hardware_buffer_properties.allocation_size;
+        let memory_type_bits = hardware_buffer_properties.memory_type_bits;
+        let external_format = format_properties.external_format;
+        log::info!(
+            "Android external-format AHB import: alloc_size={} memory_type_bits={:#x} format={:?} external_format={:#x} format_features={:#x} suggested_ycbcr_model={:?} suggested_ycbcr_range={:?} suggested_x_chroma_offset={:?} suggested_y_chroma_offset={:?} components={:?}",
+            allocation_size,
+            memory_type_bits,
+            format_properties.format,
+            external_format,
+            format_properties.format_features.as_raw(),
+            format_properties.suggested_ycbcr_model,
+            format_properties.suggested_ycbcr_range,
+            format_properties.suggested_x_chroma_offset,
+            format_properties.suggested_y_chroma_offset,
+            format_properties.sampler_ycbcr_conversion_components,
+        );
+
+        // Step 1: build VkSamplerYcbcrConversion from suggested params + external format.
+        // Force RGB_IDENTITY + ITU_FULL + IDENTITY component swizzle so the
+        // sampler returns the raw Y plane byte on the R channel without any
+        // YCbCr→RGB matrix conversion. This is required for the bit-exact
+        // luma extract path. The implementation is allowed to override these
+        // (any host-supplied combination of ycbcrModel/Range is permitted with
+        // an external format), but components is ignored for external formats.
+        let mut external_format_for_conversion =
+            vk::ExternalFormatANDROID::default().external_format(external_format);
+        let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
+            .format(vk::Format::UNDEFINED)
+            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_IDENTITY)
+            .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL)
+            .components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::IDENTITY,
+                g: vk::ComponentSwizzle::IDENTITY,
+                b: vk::ComponentSwizzle::IDENTITY,
+                a: vk::ComponentSwizzle::IDENTITY,
+            })
+            .x_chroma_offset(format_properties.suggested_x_chroma_offset)
+            .y_chroma_offset(format_properties.suggested_y_chroma_offset)
+            .chroma_filter(vk::Filter::NEAREST)
+            .force_explicit_reconstruction(false)
+            .push_next(&mut external_format_for_conversion);
+        let ycbcr_conversion = unsafe {
+            self.shared
+                .raw
+                .create_sampler_ycbcr_conversion(&conversion_info, None)
+        }
+        .map_err(|err| {
+            log::error!(
+                "Android external-format AHB: vkCreateSamplerYcbcrConversion failed: {:?}",
+                err
+            );
+            super::map_host_device_oom_err(err)
+        })?;
+
+        // Step 2: create VkImage with format=UNDEFINED + ExternalFormatANDROID +
+        // ExternalMemoryImageCreateInfo + ImageFormatListInfo intentionally absent.
+        let mut external_format_for_image =
+            vk::ExternalFormatANDROID::default().external_format(external_format);
+        let mut external_memory_image_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let image_create_info = vk::ImageCreateInfo::default()
+            .flags(vk::ImageCreateFlags::empty())
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::UNDEFINED)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external_memory_image_info)
+            .push_next(&mut external_format_for_image);
+        let image = match unsafe { self.shared.raw.create_image(&image_create_info, None) } {
+            Ok(image) => image,
+            Err(err) => {
+                log::error!(
+                    "Android external-format AHB: vkCreateImage(UNDEFINED+ExternalFormatANDROID) failed: {:?}",
+                    err
+                );
+                unsafe {
+                    self.shared
+                        .raw
+                        .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None)
+                };
+                return Err(super::map_host_device_oom_and_ioca_err(err));
+            }
+        };
+
+        if let Some(label) = label {
+            unsafe { self.shared.set_object_name(image, label) };
+        }
+
+        // Step 3: allocate dedicated memory imported from the AHardwareBuffer.
+        let image_requirements_memory_type_bits = unsafe {
+            self.shared
+                .raw
+                .get_image_memory_requirements(image)
+                .memory_type_bits
+        };
+        let intersected_memory_type_bits = image_requirements_memory_type_bits & memory_type_bits;
+        let memory_type_index = self
+            .find_memory_type_index(intersected_memory_type_bits, vk::MemoryPropertyFlags::empty())
+            .ok_or_else(|| {
+                log::error!(
+                    "Android external-format AHB: no compatible memory type for bits {:#x}",
+                    intersected_memory_type_bits
+                );
+                crate::DeviceError::ResourceCreationFailed
+            });
+        let memory_type_index = match memory_type_index {
+            Ok(idx) => idx,
+            Err(err) => {
+                unsafe {
+                    self.shared.raw.destroy_image(image, None);
+                    self.shared
+                        .raw
+                        .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None);
+                }
+                return Err(err);
+            }
+        };
+
+        let mut dedicated_allocate_info = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let mut import_memory_info =
+            vk::ImportAndroidHardwareBufferInfoANDROID::default().buffer(ahardware_buffer.cast());
+        let memory_allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(allocation_size)
+            .memory_type_index(memory_type_index as _)
+            .push_next(&mut dedicated_allocate_info)
+            .push_next(&mut import_memory_info);
+        let memory = match unsafe { self.shared.raw.allocate_memory(&memory_allocate_info, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                log::error!(
+                    "Android external-format AHB: vkAllocateMemory failed: {:?}",
+                    err
+                );
+                unsafe {
+                    self.shared.raw.destroy_image(image, None);
+                    self.shared
+                        .raw
+                        .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None);
+                }
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        if let Err(err) = unsafe { self.shared.raw.bind_image_memory(image, memory, 0) } {
+            log::error!(
+                "Android external-format AHB: vkBindImageMemory failed: {:?}",
+                err
+            );
+            unsafe {
+                self.shared.raw.free_memory(memory, None);
+                self.shared.raw.destroy_image(image, None);
+                self.shared
+                    .raw
+                    .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None);
+            }
+            return Err(super::map_host_device_oom_err(err));
+        }
+
+        Ok(super::AndroidExternalFormatImport {
+            image,
+            memory,
+            ycbcr_conversion,
+            external_format,
+            width,
+            height,
+        })
+    }
+
+    /// Releases the raw Vulkan handles produced by
+    /// `texture_from_android_hardware_buffer_external_format`.
+    ///
+    /// # Safety
+    ///
+    /// - The handles must have been produced by this device.
+    /// - No outstanding image views or descriptor uses may reference them.
+    #[cfg(target_os = "android")]
+    pub unsafe fn destroy_android_external_format_import(
+        &self,
+        import: super::AndroidExternalFormatImport,
+    ) {
+        unsafe {
+            self.shared.raw.destroy_image(import.image, None);
+            self.shared.raw.free_memory(import.memory, None);
+            self.shared
+                .raw
+                .destroy_sampler_ycbcr_conversion(import.ycbcr_conversion, None);
+        }
+    }
+
+    /// Sample one Android external-format `AHardwareBuffer` through a
+    /// `VkSamplerYcbcrConversion` and write the resulting BT.601 luma into a
+    /// single layer of an existing R8 destination image.
+    ///
+    /// Used by Brush's Android frontend when `MediaCodec` returns an opaque
+    /// vendor format (e.g. Adreno's `0x7FA30C06` on PKH120) that cannot be
+    /// resolved to `VK_FORMAT_G8_B8R8_2PLANE_420_UNORM`. wgpu has no public
+    /// API for immutable samplers or external-format textures, so the entire
+    /// extractor pipeline (descriptor layout, compute pipeline, transient
+    /// command buffer) is built and torn down inside a single hal call.
+    ///
+    /// The caller is responsible for declaring `destination_image` to the
+    /// wgpu side as `R8Unorm` 2D-array with usage including `STORAGE_BINDING`
+    /// and `TEXTURE_BINDING`. Layout management:
+    ///   * The destination layer is transitioned from
+    ///     `destination_initial_layout` → `GENERAL` for the dispatch and then
+    ///     to `destination_final_layout` before the submitted queue work completes.
+    ///   * Other layers of the destination image are not touched.
+    /// - Returns a cleanup callback that must be retained until a later queue-completion point on
+    ///   the same Vulkan queue, so temporary import/descriptors/command resources are not dropped
+    ///   while the GPU work is still in flight.
+    ///
+    /// # Safety
+    ///
+    /// - The Vulkan device must have enabled
+    ///   `VK_ANDROID_external_memory_android_hardware_buffer`,
+    ///   `VK_KHR_sampler_ycbcr_conversion`, and `VK_KHR_external_memory`.
+    /// - `ahardware_buffer` must be valid and at least `width × height`.
+    /// - `destination_image` must be a 2D `R8_UNORM` image with at least
+    ///   `destination_layer + 1` array layers and usage including
+    ///   `STORAGE`. It must not be in use on another queue at submit time.
+    /// - The provided initial layout must match the image's actual layout.
+    #[cfg(target_os = "android")]
+    pub unsafe fn extract_luma_from_external_format_ahb(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+        width: u32,
+        height: u32,
+        destination_image: vk::Image,
+        destination_layer: u32,
+        destination_initial_layout: vk::ImageLayout,
+        destination_final_layout: vk::ImageLayout,
+        label: Option<&str>,
+    ) -> Result<super::AndroidExternalFormatExtractionCleanup, crate::DeviceError> {
+        use super::android_ahb_extract::{
+            EXTRACT_LUMA_WORKGROUP_X, EXTRACT_LUMA_WORKGROUP_Y, ExtractLumaPushConstants,
+            extract_luma_spirv_words,
+        };
+
+        if ahardware_buffer.is_null() {
+            log::error!("extract_luma_from_external_format_ahb: null AHardwareBuffer pointer");
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if width == 0 || height == 0 {
+            log::error!(
+                "extract_luma_from_external_format_ahb: zero extent {}x{}",
+                width,
+                height
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if destination_image == vk::Image::null() {
+            log::error!("extract_luma_from_external_format_ahb: null destination image");
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        // Step A: import the AHB → undefined-format VkImage + ycbcr conversion.
+        //
+        // The shared importer requests the driver-suggested YCbCr model and
+        // range so the resulting handle is appropriate for general
+        // RGB-output sampling. Bit-exact luma extraction needs different
+        // settings, so we throw away the suggested conversion and create an
+        // IDENTITY one immediately below. The image binding is independent
+        // of the conversion handle, so this swap is safe.
+        let mut import = unsafe {
+            self.texture_from_android_hardware_buffer_external_format(
+                ahardware_buffer,
+                width,
+                height,
+                label,
+            )
+        }?;
+
+        // Step A2: replace the suggested-params YCbCr conversion with an
+        // IDENTITY-everything one. With:
+        //   * ycbcr_model = RGB_IDENTITY  (no YCbCr→RGB matrix)
+        //   * ycbcr_range = ITU_FULL      (no [16,235]→[0,1] expansion)
+        //   * components  = IDENTITY      (no channel swizzle)
+        // and a NEAREST-filter sampler at texel-center UVs, the R channel
+        // returned to the shader is exactly `Y_byte / 255.0`. Combined
+        // with `R8_UNORM` storage (which round-trips u/255 ↔ u losslessly),
+        // the destination layer is bit-equal to the AHB's Y plane.
+        //
+        // This is the only configuration the spec guarantees to skip the
+        // implementation's fixed-point YCbCr matrix; suggested params on
+        // Adreno/Mali round-trip through an irreversible 8-bit-per-channel
+        // matrix that would otherwise drift each frame's residual.
+        let identity_ycbcr_conversion = {
+            let mut external_format_for_conversion =
+                vk::ExternalFormatANDROID::default().external_format(import.external_format);
+            let identity_components = vk::ComponentMapping {
+                r: vk::ComponentSwizzle::IDENTITY,
+                g: vk::ComponentSwizzle::IDENTITY,
+                b: vk::ComponentSwizzle::IDENTITY,
+                a: vk::ComponentSwizzle::IDENTITY,
+            };
+            let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
+                .format(vk::Format::UNDEFINED)
+                .ycbcr_model(vk::SamplerYcbcrModelConversion::RGB_IDENTITY)
+                .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL)
+                .components(identity_components)
+                .x_chroma_offset(vk::ChromaLocation::COSITED_EVEN)
+                .y_chroma_offset(vk::ChromaLocation::COSITED_EVEN)
+                .chroma_filter(vk::Filter::NEAREST)
+                .force_explicit_reconstruction(false)
+                .push_next(&mut external_format_for_conversion);
+            match unsafe {
+                self.shared
+                    .raw
+                    .create_sampler_ycbcr_conversion(&conversion_info, None)
+            } {
+                Ok(c) => c,
+                Err(err) => {
+                    log::error!(
+                        "extract_luma: vkCreateSamplerYcbcrConversion(IDENTITY) failed: {:?}",
+                        err
+                    );
+                    unsafe { self.destroy_android_external_format_import(import) };
+                    return Err(super::map_host_device_oom_err(err));
+                }
+            }
+        };
+        unsafe {
+            self.shared
+                .raw
+                .destroy_sampler_ycbcr_conversion(import.ycbcr_conversion, None);
+        }
+        import.ycbcr_conversion = identity_ycbcr_conversion;
+
+        // Track every Vulkan handle we create here so an early return (or
+        // fence wait failure) can tear them down without leaks. We populate
+        // each `Option` after a successful create and `take()` them when
+        // ownership transfers to the cleanup path. Drop semantics are not
+        // available on raw `vk::*` handles, so unwind is done explicitly.
+        let raw = &self.shared.raw;
+        let mut sampler = vk::Sampler::null();
+        let mut src_view = vk::ImageView::null();
+        let mut dst_view = vk::ImageView::null();
+        let mut descriptor_set_layout = vk::DescriptorSetLayout::null();
+        let mut pipeline_layout = vk::PipelineLayout::null();
+        let mut shader_module = vk::ShaderModule::null();
+        let mut pipeline = vk::Pipeline::null();
+        let mut descriptor_pool = vk::DescriptorPool::null();
+        let mut command_pool = vk::CommandPool::null();
+        let mut command_buffer = vk::CommandBuffer::null();
+        let mut fence = vk::Fence::null();
+
+        // Bundle the unwind sequence into a single closure-like block so
+        // every error path is uniform. Order matches reverse-of-creation.
+        let cleanup = |sampler: vk::Sampler,
+                       src_view: vk::ImageView,
+                       dst_view: vk::ImageView,
+                       descriptor_set_layout: vk::DescriptorSetLayout,
+                       pipeline_layout: vk::PipelineLayout,
+                       shader_module: vk::ShaderModule,
+                       pipeline: vk::Pipeline,
+                       descriptor_pool: vk::DescriptorPool,
+                       command_pool: vk::CommandPool,
+                       fence: vk::Fence| unsafe {
+            if fence != vk::Fence::null() {
+                raw.destroy_fence(fence, None);
+            }
+            if command_pool != vk::CommandPool::null() {
+                raw.destroy_command_pool(command_pool, None);
+            }
+            if descriptor_pool != vk::DescriptorPool::null() {
+                raw.destroy_descriptor_pool(descriptor_pool, None);
+            }
+            if pipeline != vk::Pipeline::null() {
+                raw.destroy_pipeline(pipeline, None);
+            }
+            if shader_module != vk::ShaderModule::null() {
+                raw.destroy_shader_module(shader_module, None);
+            }
+            if pipeline_layout != vk::PipelineLayout::null() {
+                raw.destroy_pipeline_layout(pipeline_layout, None);
+            }
+            if descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                raw.destroy_descriptor_set_layout(descriptor_set_layout, None);
+            }
+            if dst_view != vk::ImageView::null() {
+                raw.destroy_image_view(dst_view, None);
+            }
+            if src_view != vk::ImageView::null() {
+                raw.destroy_image_view(src_view, None);
+            }
+            if sampler != vk::Sampler::null() {
+                raw.destroy_sampler(sampler, None);
+            }
+        };
+
+        // Step B: immutable YCbCr sampler. The conversion handle from the
+        // import is referenced (not consumed) — it is destroyed when we
+        // call `destroy_android_external_format_import` at the end.
+        //
+        // Filters are NEAREST so combined with texel-center UVs the shader
+        // reads the raw plane-0 byte verbatim — no bilinear blending of
+        // neighboring Y samples that would corrupt residual reconstruction.
+        let mut sampler_ycbcr_info =
+            vk::SamplerYcbcrConversionInfo::default().conversion(import.ycbcr_conversion);
+        let sampler_create_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .anisotropy_enable(false)
+            .compare_enable(false)
+            .min_lod(0.0)
+            .max_lod(0.0)
+            .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK)
+            .unnormalized_coordinates(false)
+            .push_next(&mut sampler_ycbcr_info);
+        sampler = match unsafe { raw.create_sampler(&sampler_create_info, None) } {
+            Ok(s) => s,
+            Err(err) => {
+                log::error!("extract_luma: vkCreateSampler(ycbcr) failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        // Step C: source image view (UNDEFINED format + ycbcr conversion).
+        let mut src_view_ycbcr_info =
+            vk::SamplerYcbcrConversionInfo::default().conversion(import.ycbcr_conversion);
+        let src_view_info = vk::ImageViewCreateInfo::default()
+            .image(import.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::UNDEFINED)
+            .components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::IDENTITY,
+                g: vk::ComponentSwizzle::IDENTITY,
+                b: vk::ComponentSwizzle::IDENTITY,
+                a: vk::ComponentSwizzle::IDENTITY,
+            })
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .push_next(&mut src_view_ycbcr_info);
+        src_view = match unsafe { raw.create_image_view(&src_view_info, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                log::error!("extract_luma: vkCreateImageView(src) failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_and_ioca_err(err));
+            }
+        };
+
+        // Step D: destination image view (R8_UNORM 2D, single layer).
+        let dst_view_info = vk::ImageViewCreateInfo::default()
+            .image(destination_image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::R8_UNORM)
+            .components(vk::ComponentMapping {
+                r: vk::ComponentSwizzle::IDENTITY,
+                g: vk::ComponentSwizzle::IDENTITY,
+                b: vk::ComponentSwizzle::IDENTITY,
+                a: vk::ComponentSwizzle::IDENTITY,
+            })
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: destination_layer,
+                layer_count: 1,
+            });
+        dst_view = match unsafe { raw.create_image_view(&dst_view_info, None) } {
+            Ok(v) => v,
+            Err(err) => {
+                log::error!("extract_luma: vkCreateImageView(dst) failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_and_ioca_err(err));
+            }
+        };
+
+        // Step E: descriptor set layout. Binding 0 is COMBINED_IMAGE_SAMPLER
+        // with the YCbCr-converting sampler as immutable; binding 1 is the
+        // STORAGE_IMAGE for the R8 destination layer.
+        let immutable_samplers = [sampler];
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .immutable_samplers(&immutable_samplers),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let descriptor_set_layout_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        descriptor_set_layout =
+            match unsafe { raw.create_descriptor_set_layout(&descriptor_set_layout_info, None) } {
+                Ok(l) => l,
+                Err(err) => {
+                    log::error!(
+                        "extract_luma: vkCreateDescriptorSetLayout failed: {:?}",
+                        err
+                    );
+                    cleanup(
+                        sampler,
+                        src_view,
+                        dst_view,
+                        descriptor_set_layout,
+                        pipeline_layout,
+                        shader_module,
+                        pipeline,
+                        descriptor_pool,
+                        command_pool,
+                        fence,
+                    );
+                    unsafe { self.destroy_android_external_format_import(import) };
+                    return Err(super::map_host_device_oom_err(err));
+                }
+            };
+
+        // Step F: pipeline layout with one push-constant range.
+        let push_constant_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(size_of::<ExtractLumaPushConstants>() as u32)];
+        let descriptor_set_layouts = [descriptor_set_layout];
+        let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&descriptor_set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
+        pipeline_layout = match unsafe { raw.create_pipeline_layout(&pipeline_layout_info, None) }
+        {
+            Ok(l) => l,
+            Err(err) => {
+                log::error!("extract_luma: vkCreatePipelineLayout failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        // Step G: shader module from embedded SPIR-V.
+        let spirv_words = extract_luma_spirv_words();
+        let shader_module_info = vk::ShaderModuleCreateInfo::default().code(&spirv_words);
+        shader_module = match unsafe { raw.create_shader_module(&shader_module_info, None) } {
+            Ok(m) => m,
+            Err(err) => {
+                log::error!("extract_luma: vkCreateShaderModule failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        // Step H: compute pipeline.
+        let entry_point_name = c"main";
+        let stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module)
+            .name(entry_point_name);
+        let pipeline_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage_info)
+            .layout(pipeline_layout)];
+        pipeline = match unsafe {
+            raw.create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
+        } {
+            Ok(pipelines) => pipelines[0],
+            Err((_, err)) => {
+                log::error!("extract_luma: vkCreateComputePipelines failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        // Step I: descriptor pool + set, then update.
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 1,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: 1,
+            },
+        ];
+        let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        descriptor_pool = match unsafe { raw.create_descriptor_pool(&descriptor_pool_info, None) }
+        {
+            Ok(p) => p,
+            Err(err) => {
+                log::error!("extract_luma: vkCreateDescriptorPool failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let descriptor_set_layouts_for_alloc = [descriptor_set_layout];
+        let descriptor_set_alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&descriptor_set_layouts_for_alloc);
+        let descriptor_set =
+            match unsafe { raw.allocate_descriptor_sets(&descriptor_set_alloc_info) } {
+                Ok(sets) => sets[0],
+                Err(err) => {
+                    log::error!("extract_luma: vkAllocateDescriptorSets failed: {:?}", err);
+                    cleanup(
+                        sampler,
+                        src_view,
+                        dst_view,
+                        descriptor_set_layout,
+                        pipeline_layout,
+                        shader_module,
+                        pipeline,
+                        descriptor_pool,
+                        command_pool,
+                        fence,
+                    );
+                    unsafe { self.destroy_android_external_format_import(import) };
+                    return Err(super::map_host_device_oom_err(err));
+                }
+            };
+
+        let combined_image_info = [vk::DescriptorImageInfo::default()
+            .image_view(src_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let storage_image_info = [vk::DescriptorImageInfo::default()
+            .image_view(dst_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let descriptor_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&combined_image_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(&storage_image_info),
+        ];
+        unsafe { raw.update_descriptor_sets(&descriptor_writes, &[]) };
+
+        // Step J: transient command pool + primary command buffer + fence.
+        let command_pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(self.shared.queue_index);
+        command_pool = match unsafe { raw.create_command_pool(&command_pool_info, None) } {
+            Ok(p) => p,
+            Err(err) => {
+                log::error!("extract_luma: vkCreateCommandPool failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let command_buffer_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        command_buffer = match unsafe { raw.allocate_command_buffers(&command_buffer_info) } {
+            Ok(bufs) => bufs[0],
+            Err(err) => {
+                log::error!("extract_luma: vkAllocateCommandBuffers failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let fence_info = vk::FenceCreateInfo::default();
+        fence = match unsafe { raw.create_fence(&fence_info, None) } {
+            Ok(f) => f,
+            Err(err) => {
+                log::error!("extract_luma: vkCreateFence failed: {:?}", err);
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        // Step K: record. Wrap in a closure that returns Result so we can
+        // funnel command-recording errors through the same teardown path.
+        let record_and_submit = || -> Result<(), crate::DeviceError> {
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe { raw.begin_command_buffer(command_buffer, &begin_info) }
+                .map_err(super::map_host_device_oom_err)?;
+
+            // Source: ownership transfer FOREIGN → graphics queue and
+            // UNDEFINED → SHADER_READ_ONLY_OPTIMAL.
+            let src_barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(self.shared.queue_index)
+                .image(import.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            // Destination: callerLayout → GENERAL, just the target layer.
+            let dst_barrier_pre = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .old_layout(destination_initial_layout)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(destination_image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: destination_layer,
+                    layer_count: 1,
+                });
+            unsafe {
+                raw.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[src_barrier, dst_barrier_pre],
+                );
+
+                raw.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline,
+                );
+                raw.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::COMPUTE,
+                    pipeline_layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+                let push = ExtractLumaPushConstants {
+                    width,
+                    height,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let push_bytes = core::slice::from_raw_parts(
+                    core::ptr::addr_of!(push).cast::<u8>(),
+                    size_of::<ExtractLumaPushConstants>(),
+                );
+                raw.cmd_push_constants(
+                    command_buffer,
+                    pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_bytes,
+                );
+                let group_x = width.div_ceil(EXTRACT_LUMA_WORKGROUP_X);
+                let group_y = height.div_ceil(EXTRACT_LUMA_WORKGROUP_Y);
+                raw.cmd_dispatch(command_buffer, group_x, group_y, 1);
+            }
+
+            // Destination: GENERAL → caller-requested final layout.
+            let dst_barrier_post = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(destination_final_layout)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(destination_image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: destination_layer,
+                    layer_count: 1,
+                });
+            unsafe {
+                raw.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[dst_barrier_post],
+                );
+                raw.end_command_buffer(command_buffer)
+                    .map_err(super::map_host_device_oom_err)?;
+            }
+
+            let submit_command_buffers = [command_buffer];
+            let submit = vk::SubmitInfo::default().command_buffers(&submit_command_buffers);
+            let _queue_submit_guard = self.shared.queue_submit_lock.lock();
+            unsafe {
+                raw.queue_submit(self.shared.raw_queue, &[submit], fence)
+                    .map_err(super::map_host_device_oom_err)?;
+            }
+            Ok(())
+        };
+
+        let result = record_and_submit();
+        match result {
+            Ok(()) => {
+                let raw_cleanup = raw.clone();
+                let deferred_cleanup: super::AndroidExternalFormatExtractionCleanup = Box::new(
+                    move || unsafe {
+                        if fence != vk::Fence::null() {
+                            raw_cleanup.destroy_fence(fence, None);
+                        }
+                        if command_pool != vk::CommandPool::null() {
+                            raw_cleanup.destroy_command_pool(command_pool, None);
+                        }
+                        if descriptor_pool != vk::DescriptorPool::null() {
+                            raw_cleanup.destroy_descriptor_pool(descriptor_pool, None);
+                        }
+                        if pipeline != vk::Pipeline::null() {
+                            raw_cleanup.destroy_pipeline(pipeline, None);
+                        }
+                        if shader_module != vk::ShaderModule::null() {
+                            raw_cleanup.destroy_shader_module(shader_module, None);
+                        }
+                        if pipeline_layout != vk::PipelineLayout::null() {
+                            raw_cleanup.destroy_pipeline_layout(pipeline_layout, None);
+                        }
+                        if descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                            raw_cleanup.destroy_descriptor_set_layout(descriptor_set_layout, None);
+                        }
+                        if dst_view != vk::ImageView::null() {
+                            raw_cleanup.destroy_image_view(dst_view, None);
+                        }
+                        if src_view != vk::ImageView::null() {
+                            raw_cleanup.destroy_image_view(src_view, None);
+                        }
+                        if sampler != vk::Sampler::null() {
+                            raw_cleanup.destroy_sampler(sampler, None);
+                        }
+                        raw_cleanup.destroy_image(import.image, None);
+                        raw_cleanup.free_memory(import.memory, None);
+                        raw_cleanup
+                            .destroy_sampler_ycbcr_conversion(import.ycbcr_conversion, None);
+                    },
+                );
+                Ok(deferred_cleanup)
+            }
+            Err(err) => {
+                cleanup(
+                    sampler,
+                    src_view,
+                    dst_view,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                    descriptor_pool,
+                    command_pool,
+                    fence,
+                );
+                unsafe { self.destroy_android_external_format_import(import) };
+                Err(err)
+            }
+        }
     }
 
     /// # Safety

@@ -34,6 +34,10 @@ mod drm;
 mod instance;
 mod sampler;
 
+// Compile-time self-contained; runtime callers in `device.rs` are
+// gated on `target_os = "android"`.
+mod android_ahb_extract;
+
 use std::{
     borrow::Borrow,
     boxed::Box,
@@ -640,6 +644,7 @@ struct DeviceShared {
     family_index: u32,
     queue_index: u32,
     raw_queue: vk::Queue,
+    queue_submit_lock: Mutex<()>,
     drop_guard: Option<crate::DropGuard>,
     instance: Arc<InstanceShared>,
     physical_device: vk::PhysicalDevice,
@@ -803,6 +808,25 @@ pub struct AccelerationStructure {
 }
 
 impl crate::DynAccelerationStructure for AccelerationStructure {}
+
+/// Raw Vulkan handles produced by
+/// `Device::texture_from_android_hardware_buffer_external_format`. The owner
+/// is responsible for releasing them via
+/// `Device::destroy_android_external_format_import` once no descriptor or view
+/// references remain.
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+pub struct AndroidExternalFormatImport {
+    pub image: vk::Image,
+    pub memory: vk::DeviceMemory,
+    pub ycbcr_conversion: vk::SamplerYcbcrConversion,
+    pub external_format: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(target_os = "android")]
+pub type AndroidExternalFormatExtractionCleanup = Box<dyn FnOnce() + Send>;
 
 #[derive(Debug)]
 pub struct Texture {
@@ -1297,6 +1321,7 @@ impl crate::Queue for Queue {
         }
 
         profiling::scope!("vkQueueSubmit");
+        let _queue_submit_guard = self.device.queue_submit_lock.lock();
         unsafe {
             self.device
                 .raw
@@ -1341,6 +1366,7 @@ impl crate::Queue for Queue {
 
         let suboptimal = {
             profiling::scope!("vkQueuePresentKHR");
+            let _queue_submit_guard = self.device.queue_submit_lock.lock();
             unsafe { self.swapchain_fn.queue_present(self.raw, &vk_info) }.map_err(|error| {
                 match error {
                     vk::Result::ERROR_OUT_OF_DATE_KHR => crate::SurfaceError::Outdated,

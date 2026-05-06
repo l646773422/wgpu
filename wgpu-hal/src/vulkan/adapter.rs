@@ -2091,6 +2091,7 @@ impl super::Adapter {
             family_index,
             queue_index,
             raw_queue,
+            queue_submit_lock: Mutex::new(()),
             drop_guard,
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,

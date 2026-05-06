@@ -1,0 +1,51 @@
+#version 450
+//
+// Android external-format AHB -> R8 luma extractor (BIT-EXACT path).
+//
+// The host pipeline pairs this shader with a VkSamplerYcbcrConversion that
+// uses YCBCR_IDENTITY model + ITU_FULL range so the sampler returns each
+// plane sample unmodified. For multi-plane YCbCr formats the canonical
+// component mapping (matching VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM) is
+// .g = Y, .b = Cb, .r = Cr. We therefore sample .g to get the raw Y plane
+// byte. The U8 -> unorm-float -> R8_UNORM round-trip is defined as exact
+// (u/255 * 255 -> round -> u), so the destination layer is bit-equal to
+// the AHB's Y plane after the dispatch.
+//
+// We deliberately do NOT compute BT.601 / BT.709 luma here. Any matrix
+// multiplication on float-converted YCbCr would re-introduce ~1 LSB drift
+// per pixel, which compounds across the residual decode chain.
+//
+// Compile: glslangValidator -V --target-env vulkan1.1 -S comp -o android_ahb_extract_luma.spv android_ahb_extract_luma.comp
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Combined image sampler. Host descriptor layout supplies an immutable
+// sampler bound to the IDENTITY-configured VkSamplerYcbcrConversion.
+layout(set = 0, binding = 0) uniform sampler2D ycbcr_tex;
+
+// Destination R8 storage image (a single 2D layer of the apply pipeline's
+// luma array, selected by the host through baseArrayLayer in the view).
+layout(set = 0, binding = 1, r8) uniform writeonly image2D dst;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height) {
+        return;
+    }
+    // Texel-center UV. With NEAREST + IDENTITY ycbcr, this returns the raw
+    // plane-0 (Y) sample exactly: R = Y_byte / 255.0.
+    vec2 dim = vec2(float(pc.width), float(pc.height));
+    vec2 uv = (vec2(float(gid.x), float(gid.y)) + vec2(0.5)) / dim;
+    // For multi-plane YCbCr formats (e.g. G8_B8_R8_3PLANE_420_UNORM and the
+    // external-format equivalent on Adreno), the canonical channel mapping
+    // is .g = Y, .b = Cb, .r = Cr. Sample .g to get the raw Y plane byte.
+    float y = textureLod(ycbcr_tex, uv, 0.0).g;
+    imageStore(dst, ivec2(gid), vec4(y, 0.0, 0.0, 1.0));
+}
