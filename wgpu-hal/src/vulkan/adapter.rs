@@ -2094,6 +2094,8 @@ impl super::Adapter {
             queue_submit_lock: Mutex::new(()),
             #[cfg(target_os = "android")]
             android_external_luma_extractors: Mutex::new(Default::default()),
+            #[cfg(target_os = "android")]
+            android_external_residual_apply_contexts: Mutex::new(Default::default()),
             drop_guard,
             instance: Arc::clone(&self.instance),
             physical_device: self.raw,

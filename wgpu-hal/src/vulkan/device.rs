@@ -117,6 +117,46 @@ impl AndroidExternalLumaExtractorContext {
     }
 }
 
+#[cfg(target_os = "android")]
+#[derive(Clone)]
+pub(crate) struct AndroidExternalResidualApplyContext {
+    raw: ash::Device,
+    pub(crate) ycbcr_conversion: vk::SamplerYcbcrConversion,
+    pub(crate) sampler: vk::Sampler,
+    pub(crate) descriptor_set_layout: vk::DescriptorSetLayout,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) shader_module: vk::ShaderModule,
+    pub(crate) pipeline: vk::Pipeline,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidExternalResidualApplyContext {
+    pub(crate) unsafe fn destroy(&self) {
+        unsafe {
+            if self.pipeline != vk::Pipeline::null() {
+                self.raw.destroy_pipeline(self.pipeline, None);
+            }
+            if self.shader_module != vk::ShaderModule::null() {
+                self.raw.destroy_shader_module(self.shader_module, None);
+            }
+            if self.pipeline_layout != vk::PipelineLayout::null() {
+                self.raw.destroy_pipeline_layout(self.pipeline_layout, None);
+            }
+            if self.descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                self.raw
+                    .destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            }
+            if self.sampler != vk::Sampler::null() {
+                self.raw.destroy_sampler(self.sampler, None);
+            }
+            if self.ycbcr_conversion != vk::SamplerYcbcrConversion::null() {
+                self.raw
+                    .destroy_sampler_ycbcr_conversion(self.ycbcr_conversion, None);
+            }
+        }
+    }
+}
+
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
     ///
@@ -1490,6 +1530,234 @@ impl super::Device {
         Ok((context, false))
     }
 
+    #[cfg(target_os = "android")]
+    fn create_android_external_residual_apply_context(
+        &self,
+        external_format: u64,
+    ) -> Result<AndroidExternalResidualApplyContext, crate::DeviceError> {
+        use super::android_ahb_residual_apply::{
+            apply_feature_residual_spirv_words, APPLY_FEATURE_RESIDUAL_PUSH_CONSTANTS_MAX_SIZE,
+        };
+
+        let raw = &self.shared.raw;
+        let identity_contract = android_external_luma_identity_contract();
+        let mut ycbcr_conversion = vk::SamplerYcbcrConversion::null();
+        let mut sampler = vk::Sampler::null();
+        let mut descriptor_set_layout = vk::DescriptorSetLayout::null();
+        let mut pipeline_layout = vk::PipelineLayout::null();
+        let mut shader_module = vk::ShaderModule::null();
+        let mut pipeline = vk::Pipeline::null();
+
+        let cleanup = |ycbcr_conversion: vk::SamplerYcbcrConversion,
+                       sampler: vk::Sampler,
+                       descriptor_set_layout: vk::DescriptorSetLayout,
+                       pipeline_layout: vk::PipelineLayout,
+                       shader_module: vk::ShaderModule,
+                       pipeline: vk::Pipeline| unsafe {
+            if pipeline != vk::Pipeline::null() {
+                raw.destroy_pipeline(pipeline, None);
+            }
+            if shader_module != vk::ShaderModule::null() {
+                raw.destroy_shader_module(shader_module, None);
+            }
+            if pipeline_layout != vk::PipelineLayout::null() {
+                raw.destroy_pipeline_layout(pipeline_layout, None);
+            }
+            if descriptor_set_layout != vk::DescriptorSetLayout::null() {
+                raw.destroy_descriptor_set_layout(descriptor_set_layout, None);
+            }
+            if sampler != vk::Sampler::null() {
+                raw.destroy_sampler(sampler, None);
+            }
+            if ycbcr_conversion != vk::SamplerYcbcrConversion::null() {
+                raw.destroy_sampler_ycbcr_conversion(ycbcr_conversion, None);
+            }
+        };
+
+        let mut external_format_info =
+            vk::ExternalFormatANDROID::default().external_format(external_format);
+        let ycbcr_conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
+            .format(vk::Format::UNDEFINED)
+            .ycbcr_model(identity_contract.ycbcr_model)
+            .ycbcr_range(identity_contract.ycbcr_range)
+            .components(identity_contract.components)
+            .x_chroma_offset(vk::ChromaLocation::MIDPOINT)
+            .y_chroma_offset(vk::ChromaLocation::MIDPOINT)
+            .chroma_filter(identity_contract.chroma_filter)
+            .force_explicit_reconstruction(false)
+            .push_next(&mut external_format_info);
+        ycbcr_conversion = match unsafe {
+            raw.create_sampler_ycbcr_conversion(&ycbcr_conversion_info, None)
+        } {
+            Ok(conversion) => conversion,
+            Err(err) => return Err(super::map_host_device_oom_and_ioca_err(err)),
+        };
+
+        let mut sampler_ycbcr_info =
+            vk::SamplerYcbcrConversionInfo::default().conversion(ycbcr_conversion);
+        let sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST)
+            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .max_lod(0.0)
+            .push_next(&mut sampler_ycbcr_info);
+        sampler = match unsafe { raw.create_sampler(&sampler_info, None) } {
+            Ok(created) => created,
+            Err(err) => {
+                cleanup(
+                    ycbcr_conversion,
+                    sampler,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                );
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let immutable_samplers = [sampler];
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .immutable_samplers(&immutable_samplers),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        let descriptor_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        descriptor_set_layout = match unsafe { raw.create_descriptor_set_layout(&descriptor_layout_info, None) } {
+            Ok(layout) => layout,
+            Err(err) => {
+                cleanup(
+                    ycbcr_conversion,
+                    sampler,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                );
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let set_layouts = [descriptor_set_layout];
+        let push_constant_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(APPLY_FEATURE_RESIDUAL_PUSH_CONSTANTS_MAX_SIZE)];
+        let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_constant_ranges);
+        pipeline_layout = match unsafe { raw.create_pipeline_layout(&pipeline_layout_info, None) } {
+            Ok(layout) => layout,
+            Err(err) => {
+                cleanup(
+                    ycbcr_conversion,
+                    sampler,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                );
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let spirv_words = apply_feature_residual_spirv_words();
+        let shader_module_info = vk::ShaderModuleCreateInfo::default().code(&spirv_words);
+        shader_module = match unsafe { raw.create_shader_module(&shader_module_info, None) } {
+            Ok(module) => module,
+            Err(err) => {
+                cleanup(
+                    ycbcr_conversion,
+                    sampler,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                );
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let entry_point_name = c"main";
+        let stage_info = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module)
+            .name(entry_point_name);
+        let pipeline_info = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage_info)
+            .layout(pipeline_layout)];
+        pipeline = match unsafe {
+            raw.create_compute_pipelines(vk::PipelineCache::null(), &pipeline_info, None)
+        } {
+            Ok(pipelines) => pipelines[0],
+            Err((_, err)) => {
+                cleanup(
+                    ycbcr_conversion,
+                    sampler,
+                    descriptor_set_layout,
+                    pipeline_layout,
+                    shader_module,
+                    pipeline,
+                );
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        Ok(AndroidExternalResidualApplyContext {
+            raw: raw.clone(),
+            ycbcr_conversion,
+            sampler,
+            descriptor_set_layout,
+            pipeline_layout,
+            shader_module,
+            pipeline,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    fn get_or_create_android_external_residual_apply_context(
+        &self,
+        external_format: u64,
+        format_features: vk::FormatFeatureFlags,
+    ) -> Result<(AndroidExternalResidualApplyContext, bool), crate::DeviceError> {
+        let key = android_external_luma_extractor_key(external_format, format_features.as_raw());
+
+        if let Some(context) = self
+            .shared
+            .android_external_residual_apply_contexts
+            .lock()
+            .get(&key)
+            .cloned()
+        {
+            return Ok((context, true));
+        }
+
+        let context = self.create_android_external_residual_apply_context(external_format)?;
+        let mut cache = self.shared.android_external_residual_apply_contexts.lock();
+        if let Some(existing) = cache.get(&key).cloned() {
+            unsafe { context.destroy() };
+            return Ok((existing, true));
+        }
+        cache.insert(key, context.clone());
+        Ok((context, false))
+    }
+
     /// Sample one Android external-format `AHardwareBuffer` through a
     /// `VkSamplerYcbcrConversion` and write the resulting BT.601 luma into a
     /// single layer of an existing R8 destination image.
@@ -1920,6 +2188,311 @@ impl super::Device {
             }
             Err(err) => {
                 cleanup(src_view, dst_view, descriptor_pool, command_pool, fence);
+                unsafe { self.destroy_android_external_format_import(import) };
+                Err(err)
+            }
+        }
+    }
+
+    /// Record commands that sample one Android external-format `AHardwareBuffer` and write
+    /// feature residual values directly into a signed-q16 storage buffer.
+    ///
+    /// # Safety
+    ///
+    /// - `ahardware_buffer`, `feats_buffer`, and `q16_lut_buffer` must remain valid until the
+    ///   returned cleanup callback is invoked after later queue completion on the same queue.
+    /// - `push_constants_bytes.len()` must be non-zero, <= 80, and a multiple of 4.
+    #[cfg(target_os = "android")]
+    pub unsafe fn record_feature_residual_from_external_format_ahb(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+        width: u32,
+        height: u32,
+        feats_buffer: vk::Buffer,
+        feats_buffer_offset: vk::DeviceSize,
+        feats_buffer_range: Option<vk::DeviceSize>,
+        q16_lut_buffer: vk::Buffer,
+        q16_lut_buffer_offset: vk::DeviceSize,
+        q16_lut_buffer_range: Option<vk::DeviceSize>,
+        command_buffer: vk::CommandBuffer,
+        dispatch_x: u32,
+        dispatch_y: u32,
+        dispatch_z: u32,
+        push_constants_bytes: &[u8],
+        label: Option<&str>,
+    ) -> Result<super::AndroidExternalFormatDirectApplyResult, crate::DeviceError> {
+        use super::android_ahb_residual_apply::APPLY_FEATURE_RESIDUAL_PUSH_CONSTANTS_MAX_SIZE;
+
+        if ahardware_buffer.is_null() {
+            log::error!(
+                "record_feature_residual_from_external_format_ahb: null AHardwareBuffer pointer"
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if width == 0 || height == 0 {
+            log::error!(
+                "record_feature_residual_from_external_format_ahb: zero extent {}x{}",
+                width,
+                height
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if feats_buffer == vk::Buffer::null() || q16_lut_buffer == vk::Buffer::null() {
+            log::error!(
+                "record_feature_residual_from_external_format_ahb: null Vulkan buffer handle"
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if command_buffer == vk::CommandBuffer::null() {
+            log::error!(
+                "record_feature_residual_from_external_format_ahb: null Vulkan command buffer"
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if push_constants_bytes.is_empty()
+            || push_constants_bytes.len() % 4 != 0
+            || push_constants_bytes.len() > APPLY_FEATURE_RESIDUAL_PUSH_CONSTANTS_MAX_SIZE as usize
+        {
+            log::error!(
+                "record_feature_residual_from_external_format_ahb: invalid push constant payload size {}",
+                push_constants_bytes.len()
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        let mut import = unsafe {
+            self.texture_from_android_hardware_buffer_external_format(
+                ahardware_buffer,
+                width,
+                height,
+                label,
+            )
+        }?;
+        let raw = &self.shared.raw;
+        if import.ycbcr_conversion != vk::SamplerYcbcrConversion::null() {
+            unsafe {
+                raw.destroy_sampler_ycbcr_conversion(import.ycbcr_conversion, None);
+            }
+            import.ycbcr_conversion = vk::SamplerYcbcrConversion::null();
+        }
+        let (context, cache_hit) = self.get_or_create_android_external_residual_apply_context(
+            import.external_format,
+            import.format_features,
+        )?;
+
+        let identity_contract = android_external_luma_identity_contract();
+        let mut src_view = vk::ImageView::null();
+        let mut descriptor_pool = vk::DescriptorPool::null();
+
+        let cleanup = |src_view: vk::ImageView, descriptor_pool: vk::DescriptorPool| unsafe {
+            if descriptor_pool != vk::DescriptorPool::null() {
+                raw.destroy_descriptor_pool(descriptor_pool, None);
+            }
+            if src_view != vk::ImageView::null() {
+                raw.destroy_image_view(src_view, None);
+            }
+        };
+
+        let mut src_view_ycbcr_info =
+            vk::SamplerYcbcrConversionInfo::default().conversion(context.ycbcr_conversion);
+        let src_view_info = vk::ImageViewCreateInfo::default()
+            .image(import.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::UNDEFINED)
+            .components(identity_contract.components)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .push_next(&mut src_view_ycbcr_info);
+        src_view = match unsafe { raw.create_image_view(&src_view_info, None) } {
+            Ok(view) => view,
+            Err(err) => {
+                cleanup(src_view, descriptor_pool);
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_and_ioca_err(err));
+            }
+        };
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 1,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 2,
+            },
+        ];
+        let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(1)
+            .pool_sizes(&pool_sizes);
+        descriptor_pool = match unsafe { raw.create_descriptor_pool(&descriptor_pool_info, None) } {
+            Ok(pool) => pool,
+            Err(err) => {
+                cleanup(src_view, descriptor_pool);
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let descriptor_set_layouts_for_alloc = [context.descriptor_set_layout];
+        let descriptor_set_alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(descriptor_pool)
+            .set_layouts(&descriptor_set_layouts_for_alloc);
+        let descriptor_set = match unsafe { raw.allocate_descriptor_sets(&descriptor_set_alloc_info) } {
+            Ok(sets) => sets[0],
+            Err(err) => {
+                cleanup(src_view, descriptor_pool);
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+
+        let combined_image_info = [vk::DescriptorImageInfo::default()
+            .image_view(src_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let feats_buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(feats_buffer)
+            .offset(feats_buffer_offset)
+            .range(feats_buffer_range.unwrap_or(vk::WHOLE_SIZE))];
+        let q16_buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(q16_lut_buffer)
+            .offset(q16_lut_buffer_offset)
+            .range(q16_lut_buffer_range.unwrap_or(vk::WHOLE_SIZE))];
+        let descriptor_writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&combined_image_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&feats_buffer_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&q16_buffer_info),
+        ];
+        unsafe { raw.update_descriptor_sets(&descriptor_writes, &[]) };
+        let record = || -> Result<(), crate::DeviceError> {
+            let src_barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .dst_queue_family_index(self.shared.queue_index)
+                .image(import.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            let q16_buffer_barrier = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(q16_lut_buffer)
+                .offset(q16_lut_buffer_offset)
+                .size(q16_lut_buffer_range.unwrap_or(vk::WHOLE_SIZE));
+            let feats_buffer_barrier_pre = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(feats_buffer)
+                .offset(feats_buffer_offset)
+                .size(feats_buffer_range.unwrap_or(vk::WHOLE_SIZE));
+            unsafe {
+                raw.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[q16_buffer_barrier, feats_buffer_barrier_pre],
+                    &[src_barrier],
+                );
+                raw.cmd_bind_pipeline(
+                    command_buffer,
+                    vk::PipelineBindPoint::COMPUTE,
+                    context.pipeline,
+                );
+                raw.cmd_bind_descriptor_sets(
+                    command_buffer,
+                    vk::PipelineBindPoint::COMPUTE,
+                    context.pipeline_layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+                raw.cmd_push_constants(
+                    command_buffer,
+                    context.pipeline_layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    push_constants_bytes,
+                );
+                raw.cmd_dispatch(command_buffer, dispatch_x, dispatch_y, dispatch_z);
+            }
+
+            let feats_buffer_barrier_post = vk::BufferMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .buffer(feats_buffer)
+                .offset(feats_buffer_offset)
+                .size(feats_buffer_range.unwrap_or(vk::WHOLE_SIZE));
+            unsafe {
+                raw.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[feats_buffer_barrier_post],
+                    &[],
+                );
+            }
+            Ok(())
+        };
+
+        let result = record();
+        match result {
+            Ok(()) => {
+                let raw_cleanup = raw.clone();
+                let deferred_cleanup: super::AndroidExternalFormatExtractionCleanup =
+                    std::boxed::Box::new(move || unsafe {
+                        if descriptor_pool != vk::DescriptorPool::null() {
+                            raw_cleanup.destroy_descriptor_pool(descriptor_pool, None);
+                        }
+                        if src_view != vk::ImageView::null() {
+                            raw_cleanup.destroy_image_view(src_view, None);
+                        }
+                        raw_cleanup.destroy_image(import.image, None);
+                        raw_cleanup.free_memory(import.memory, None);
+                        if import.ycbcr_conversion != vk::SamplerYcbcrConversion::null() {
+                            raw_cleanup.destroy_sampler_ycbcr_conversion(import.ycbcr_conversion, None);
+                        }
+                    });
+                Ok(super::AndroidExternalFormatDirectApplyResult {
+                    cleanup: deferred_cleanup,
+                    cache_hit,
+                })
+            }
+            Err(err) => {
+                cleanup(src_view, descriptor_pool);
                 unsafe { self.destroy_android_external_format_import(import) };
                 Err(err)
             }

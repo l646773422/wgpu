@@ -1,0 +1,105 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D ycbcr_tex;
+
+layout(set = 0, binding = 1) buffer FeatsBuffer {
+    int feats_q16[];
+};
+
+layout(set = 0, binding = 2) readonly buffer Q16LutBuffer {
+    int q16_lut[];
+};
+
+layout(push_constant) uniform FeatureResidualPushConstants {
+    uint layout_kind;
+    uint rows;
+    uint cols;
+    uint frame_width;
+    uint frame_height;
+    uint values_per_frame;
+    uint main_channel_count;
+    uint block_width;
+    uint block_height;
+    uint block_grid_cols;
+    uint block_region_height;
+    uint blocks_per_frame;
+    int scale_q;
+    int frac;
+    uint active_frame;
+    uint dispatch_row_offset;
+    uint dispatch_linear_start;
+    uint dispatch_linear_end;
+    uint _pad1;
+} pc;
+
+const uint LAYOUT_FLAT_1D = 0u;
+const uint LAYOUT_ROW_BLOCK_GRID = 1u;
+
+uvec3 flat_1d_coords(uint row, uint col) {
+    uint linear = row * pc.cols + col;
+    uint frame_idx = linear / pc.values_per_frame;
+    uint pixel_idx = linear % pc.values_per_frame;
+    uint x = pixel_idx % pc.frame_width;
+    uint y = pixel_idx / pc.frame_width;
+    return uvec3(frame_idx, x, y);
+}
+
+uvec3 row_block_coords(uint row, uint col) {
+    uint frame_idx = row / pc.blocks_per_frame;
+    uint block_idx = row % pc.blocks_per_frame;
+    uint block_x = (block_idx % pc.block_grid_cols) * pc.block_width;
+    uint block_y = (block_idx / pc.block_grid_cols) * pc.block_height;
+    uint x = block_x + (col % pc.block_width);
+    uint y = block_y + (col / pc.block_width);
+    return uvec3(frame_idx, x, y);
+}
+
+uvec3 last_channel_flat_coords(uint row, uint col) {
+    uint frame_idx = row / pc.blocks_per_frame;
+    uint block_idx = row % pc.blocks_per_frame;
+    if (col < pc.main_channel_count) {
+        return row_block_coords(row, col);
+    }
+    uint tail_index = pc.block_region_height * pc.frame_width + block_idx;
+    uint x = tail_index % pc.frame_width;
+    uint y = tail_index / pc.frame_width;
+    return uvec3(frame_idx, x, y);
+}
+
+uvec3 coords_for(uint row, uint col) {
+    if (pc.layout_kind == LAYOUT_FLAT_1D) {
+        return flat_1d_coords(row, col);
+    }
+    if (pc.layout_kind == LAYOUT_ROW_BLOCK_GRID) {
+        return row_block_coords(row, col);
+    }
+    return last_channel_flat_coords(row, col);
+}
+
+int sample_signed_u8(uint x, uint y) {
+    float uv_x = (float(x) + 0.5) / float(pc.frame_width);
+    float uv_y = (float(y) + 0.5) / float(pc.frame_height);
+    float sampled = textureLod(ycbcr_tex, vec2(uv_x, uv_y), 0.0).g;
+    uint byte_val = uint(round(clamp(sampled, 0.0, 1.0) * 255.0));
+    return int(byte_val) - 128;
+}
+
+void main() {
+    uint logical_row = gl_GlobalInvocationID.x + pc.dispatch_row_offset;
+    uint col = gl_GlobalInvocationID.y;
+    if (logical_row >= pc.rows || col >= pc.cols) {
+        return;
+    }
+
+    uint linear = logical_row * pc.cols + col;
+    if (linear < pc.dispatch_linear_start || linear >= pc.dispatch_linear_end) {
+        return;
+    }
+
+    uvec3 coords = coords_for(logical_row, col);
+    int signed_byte = sample_signed_u8(coords.y, coords.z);
+    int q16 = q16_lut[signed_byte + 128];
+    feats_q16[linear] = feats_q16[linear] + q16;
+}

@@ -33,6 +33,7 @@ mod device;
 mod drm;
 mod instance;
 mod sampler;
+mod android_ahb_residual_apply;
 
 // Compile-time self-contained; runtime callers in `device.rs` are
 // gated on `target_os = "android"`.
@@ -657,6 +658,13 @@ struct DeviceShared {
             device::AndroidExternalLumaExtractorContext,
         >,
     >,
+    #[cfg(target_os = "android")]
+    android_external_residual_apply_contexts: Mutex<
+        FastHashMap<
+            device::AndroidExternalLumaExtractorKey,
+            device::AndroidExternalResidualApplyContext,
+        >,
+    >,
     drop_guard: Option<crate::DropGuard>,
     instance: Arc<InstanceShared>,
     physical_device: vk::PhysicalDevice,
@@ -686,6 +694,15 @@ impl Drop for DeviceShared {
         {
             let cached_contexts = self
                 .android_external_luma_extractors
+                .lock()
+                .drain()
+                .map(|(_, context)| context)
+                .collect::<Vec<_>>();
+            for context in cached_contexts {
+                unsafe { context.destroy() };
+            }
+            let cached_contexts = self
+                .android_external_residual_apply_contexts
                 .lock()
                 .drain()
                 .map(|(_, context)| context)
@@ -823,6 +840,15 @@ pub struct Buffer {
 
 impl crate::DynBuffer for Buffer {}
 
+impl Buffer {
+    /// # Safety
+    ///
+    /// - The buffer handle must not be manually destroyed
+    pub unsafe fn raw_handle(&self) -> vk::Buffer {
+        self.raw
+    }
+}
+
 #[derive(Debug)]
 pub struct AccelerationStructure {
     raw: vk::AccelerationStructureKHR,
@@ -855,6 +881,12 @@ pub type AndroidExternalFormatExtractionCleanup = Box<dyn FnOnce() + Send>;
 
 #[cfg(target_os = "android")]
 pub struct AndroidExternalFormatExtractionResult {
+    pub cleanup: AndroidExternalFormatExtractionCleanup,
+    pub cache_hit: bool,
+}
+
+#[cfg(target_os = "android")]
+pub struct AndroidExternalFormatDirectApplyResult {
     pub cleanup: AndroidExternalFormatExtractionCleanup,
     pub cache_hit: bool,
 }
