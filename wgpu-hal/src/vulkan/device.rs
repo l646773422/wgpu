@@ -11,9 +11,16 @@ use std::{
 
 use arrayvec::ArrayVec;
 use ash::{khr, vk};
-use hashbrown::hash_map::Entry;
+#[cfg(any(test, target_os = "android"))]
+use ash::vk::Handle as _;
+use hashbrown::{HashMap, hash_map::Entry};
 use parking_lot::Mutex;
 
+#[cfg(any(test, target_os = "android"))]
+use super::android_ahb_residual_apply::{
+    plan_feature_residual_descriptor_writes, ApplyFeatureResidualDescriptorBindings,
+    ApplyFeatureResidualDescriptorWritePlan,
+};
 use super::{conv, RawTlasInstance};
 use crate::TlasInstance;
 
@@ -117,7 +124,7 @@ impl AndroidExternalLumaExtractorContext {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 struct AndroidExternalResidualApplyDescriptorPool {
     raw: ash::Device,
     pool: vk::DescriptorPool,
@@ -125,13 +132,36 @@ struct AndroidExternalResidualApplyDescriptorPool {
     state: Mutex<AndroidExternalResidualApplyDescriptorPoolState>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 struct AndroidExternalResidualApplyDescriptorPoolState {
     allocated_sets: u32,
     free_sets: Vec<vk::DescriptorSet>,
+    cached_bindings: HashMap<u64, ApplyFeatureResidualDescriptorBindings>,
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
+impl AndroidExternalResidualApplyDescriptorPoolState {
+    fn plan_descriptor_writes(
+        &self,
+        descriptor_set: vk::DescriptorSet,
+        next: ApplyFeatureResidualDescriptorBindings,
+    ) -> ApplyFeatureResidualDescriptorWritePlan {
+        plan_feature_residual_descriptor_writes(
+            self.cached_bindings.get(&descriptor_set.as_raw()).copied(),
+            next,
+        )
+    }
+
+    fn remember_descriptor_bindings(
+        &mut self,
+        descriptor_set: vk::DescriptorSet,
+        bindings: ApplyFeatureResidualDescriptorBindings,
+    ) {
+        self.cached_bindings.insert(descriptor_set.as_raw(), bindings);
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
 impl AndroidExternalResidualApplyDescriptorPool {
     fn create(
         raw: &ash::Device,
@@ -161,6 +191,7 @@ impl AndroidExternalResidualApplyDescriptorPool {
             state: Mutex::new(AndroidExternalResidualApplyDescriptorPoolState {
                 allocated_sets: 0,
                 free_sets: Vec::new(),
+                cached_bindings: HashMap::new(),
             }),
         })
     }
@@ -186,6 +217,26 @@ impl AndroidExternalResidualApplyDescriptorPool {
 
     fn recycle_descriptor_set(&self, descriptor_set: vk::DescriptorSet) {
         self.state.lock().free_sets.push(descriptor_set);
+    }
+
+    fn plan_descriptor_writes(
+        &self,
+        descriptor_set: vk::DescriptorSet,
+        next: ApplyFeatureResidualDescriptorBindings,
+    ) -> ApplyFeatureResidualDescriptorWritePlan {
+        self.state
+            .lock()
+            .plan_descriptor_writes(descriptor_set, next)
+    }
+
+    fn remember_descriptor_bindings(
+        &self,
+        descriptor_set: vk::DescriptorSet,
+        bindings: ApplyFeatureResidualDescriptorBindings,
+    ) {
+        self.state
+            .lock()
+            .remember_descriptor_bindings(descriptor_set, bindings);
     }
 
     unsafe fn destroy(&self) {
@@ -513,6 +564,55 @@ impl super::DeviceShared {
                 .offset((block.offset() + range.start) & !mask)
                 .size((range.end - range.start + mask) & !mask)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec::Vec;
+
+    use ash::vk;
+    use ash::vk::Handle;
+
+    use super::AndroidExternalResidualApplyDescriptorPoolState;
+    use crate::vulkan::android_ahb_residual_apply::ApplyFeatureResidualDescriptorBindings;
+
+    #[test]
+    fn descriptor_pool_state_tracks_cached_bindings_per_descriptor_set() {
+        let mut state = AndroidExternalResidualApplyDescriptorPoolState {
+            allocated_sets: 0,
+            free_sets: Vec::new(),
+            cached_bindings: hashbrown::HashMap::new(),
+        };
+        let bindings = ApplyFeatureResidualDescriptorBindings {
+            src_view: 11,
+            feats_buffer: 21,
+            feats_offset: 31,
+            feats_range: 41,
+            q16_lut_buffer: 51,
+            q16_lut_offset: 61,
+            q16_lut_range: 71,
+        };
+
+        let descriptor_set_a = vk::DescriptorSet::from_raw(1);
+        let descriptor_set_b = vk::DescriptorSet::from_raw(2);
+
+        let first_plan = state.plan_descriptor_writes(descriptor_set_a, bindings);
+        assert!(first_plan.src_view_changed);
+        assert!(first_plan.feats_buffer_changed);
+        assert!(first_plan.q16_lut_buffer_changed);
+
+        state.remember_descriptor_bindings(descriptor_set_a, bindings);
+
+        let second_plan = state.plan_descriptor_writes(descriptor_set_a, bindings);
+        assert!(!second_plan.src_view_changed);
+        assert!(!second_plan.feats_buffer_changed);
+        assert!(!second_plan.q16_lut_buffer_changed);
+
+        let third_plan = state.plan_descriptor_writes(descriptor_set_b, bindings);
+        assert!(third_plan.src_view_changed);
+        assert!(third_plan.feats_buffer_changed);
+        assert!(third_plan.q16_lut_buffer_changed);
     }
 }
 
@@ -2426,24 +2526,52 @@ impl super::Device {
             .buffer(q16_lut_buffer)
             .offset(q16_lut_buffer_offset)
             .range(q16_lut_buffer_range.unwrap_or(vk::WHOLE_SIZE))];
-        let descriptor_writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&combined_image_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&feats_buffer_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(descriptor_set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(&q16_buffer_info),
-        ];
-        unsafe { raw.update_descriptor_sets(&descriptor_writes, &[]) };
+        let descriptor_bindings = ApplyFeatureResidualDescriptorBindings {
+            src_view: src_view.as_raw(),
+            feats_buffer: feats_buffer.as_raw(),
+            feats_offset: feats_buffer_offset,
+            feats_range: feats_buffer_range.unwrap_or(vk::WHOLE_SIZE),
+            q16_lut_buffer: q16_lut_buffer.as_raw(),
+            q16_lut_offset: q16_lut_buffer_offset,
+            q16_lut_range: q16_lut_buffer_range.unwrap_or(vk::WHOLE_SIZE),
+        };
+        let descriptor_write_plan = context
+            .descriptor_sets
+            .plan_descriptor_writes(descriptor_set, descriptor_bindings);
+        let mut descriptor_writes = ArrayVec::<vk::WriteDescriptorSet<'_>, 3>::new();
+        if descriptor_write_plan.src_view_changed {
+            descriptor_writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&combined_image_info),
+            );
+        }
+        if descriptor_write_plan.feats_buffer_changed {
+            descriptor_writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&feats_buffer_info),
+            );
+        }
+        if descriptor_write_plan.q16_lut_buffer_changed {
+            descriptor_writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(descriptor_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&q16_buffer_info),
+            );
+        }
+        if !descriptor_writes.is_empty() {
+            unsafe { raw.update_descriptor_sets(&descriptor_writes, &[]) };
+        }
+        context
+            .descriptor_sets
+            .remember_descriptor_bindings(descriptor_set, descriptor_bindings);
         let record = || -> Result<(), crate::DeviceError> {
             let src_barrier = vk::ImageMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::empty())
