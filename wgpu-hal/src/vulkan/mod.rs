@@ -38,6 +38,11 @@ mod sampler;
 // gated on `target_os = "android"`.
 mod android_ahb_extract;
 
+#[cfg(any(test, target_os = "android"))]
+pub(crate) use self::device::{
+    android_external_luma_extractor_key_for_test, android_external_luma_identity_contract,
+};
+
 use std::{
     borrow::Borrow,
     boxed::Box,
@@ -645,6 +650,13 @@ struct DeviceShared {
     queue_index: u32,
     raw_queue: vk::Queue,
     queue_submit_lock: Mutex<()>,
+    #[cfg(target_os = "android")]
+    android_external_luma_extractors: Mutex<
+        FastHashMap<
+            device::AndroidExternalLumaExtractorKey,
+            device::AndroidExternalLumaExtractorContext,
+        >,
+    >,
     drop_guard: Option<crate::DropGuard>,
     instance: Arc<InstanceShared>,
     physical_device: vk::PhysicalDevice,
@@ -669,6 +681,18 @@ impl Drop for DeviceShared {
         }
         for &raw in self.framebuffers.lock().values() {
             unsafe { self.raw.destroy_framebuffer(raw, None) };
+        }
+        #[cfg(target_os = "android")]
+        {
+            let cached_contexts = self
+                .android_external_luma_extractors
+                .lock()
+                .drain()
+                .map(|(_, context)| context)
+                .collect::<Vec<_>>();
+            for context in cached_contexts {
+                unsafe { context.destroy() };
+            }
         }
         if self.drop_guard.is_none() {
             unsafe { self.raw.destroy_device(None) };
@@ -821,12 +845,19 @@ pub struct AndroidExternalFormatImport {
     pub memory: vk::DeviceMemory,
     pub ycbcr_conversion: vk::SamplerYcbcrConversion,
     pub external_format: u64,
+    pub format_features: vk::FormatFeatureFlags,
     pub width: u32,
     pub height: u32,
 }
 
 #[cfg(target_os = "android")]
 pub type AndroidExternalFormatExtractionCleanup = Box<dyn FnOnce() + Send>;
+
+#[cfg(target_os = "android")]
+pub struct AndroidExternalFormatExtractionResult {
+    pub cleanup: AndroidExternalFormatExtractionCleanup,
+    pub cache_hit: bool,
+}
 
 #[derive(Debug)]
 pub struct Texture {

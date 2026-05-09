@@ -2413,6 +2413,30 @@ fn test_default_limits() {
     assert!(limits.max_bind_groups <= MAX_BIND_GROUPS as u32);
 }
 
+#[cfg(vulkan)]
+#[test]
+fn test_android_external_luma_identity_contract() {
+    let contract = vulkan::android_external_luma_identity_contract();
+    assert_eq!(
+        contract.ycbcr_model,
+        ash::vk::SamplerYcbcrModelConversion::YCBCR_IDENTITY
+    );
+    assert_eq!(contract.ycbcr_range, ash::vk::SamplerYcbcrRange::ITU_FULL);
+    assert_eq!(contract.chroma_filter, ash::vk::Filter::NEAREST);
+    assert_eq!(contract.components.r, ash::vk::ComponentSwizzle::IDENTITY);
+    assert_eq!(contract.components.g, ash::vk::ComponentSwizzle::IDENTITY);
+    assert_eq!(contract.components.b, ash::vk::ComponentSwizzle::IDENTITY);
+    assert_eq!(contract.components.a, ash::vk::ComponentSwizzle::IDENTITY);
+}
+
+#[cfg(vulkan)]
+#[test]
+fn test_android_external_luma_cache_key_distinguishes_format_features() {
+    let low_features = vulkan::android_external_luma_extractor_key_for_test(0x7fa30c06, 0x10);
+    let high_features = vulkan::android_external_luma_extractor_key_for_test(0x7fa30c06, 0x20);
+    assert_ne!(low_features, high_features);
+}
+
 #[derive(Clone, Debug)]
 pub struct AccelerationStructureDescriptor<'a> {
     pub label: Label<'a>,
