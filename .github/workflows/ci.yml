@@ -758,7 +758,7 @@ jobs:
           cargo fmt --manifest-path naga/xtask/Cargo.toml -- --check
 
       - name: Install Taplo
-        uses: uncenter/setup-taplo@v1
+        uses: uncenter/setup-taplo@v2
         with:
           version: "0.9.3"
 
