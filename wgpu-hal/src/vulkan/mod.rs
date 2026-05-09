@@ -39,7 +39,7 @@ mod android_ahb_residual_apply;
 // gated on `target_os = "android"`.
 mod android_ahb_extract;
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(test)]
 pub(crate) use self::device::{
     android_external_luma_extractor_key_for_test, android_external_luma_identity_contract,
 };

@@ -76,7 +76,7 @@ fn android_external_luma_extractor_key(
     }
 }
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(test)]
 pub(crate) fn android_external_luma_extractor_key_for_test(
     external_format: u64,
     format_features: u32,
@@ -158,6 +158,41 @@ impl AndroidExternalResidualApplyDescriptorPoolState {
         bindings: ApplyFeatureResidualDescriptorBindings,
     ) {
         self.cached_bindings.insert(descriptor_set.as_raw(), bindings);
+    }
+}
+
+#[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AndroidExternalDirectImportEntry {
+    ahardware_buffer_ptr: usize,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    src_view: vk::ImageView,
+    external_format: u64,
+    format_features: vk::FormatFeatureFlags,
+    width: u32,
+    height: u32,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidExternalDirectImportEntry {
+    unsafe fn destroy(self, raw: &ash::Device) {
+        unsafe {
+            if self.src_view != vk::ImageView::null() {
+                raw.destroy_image_view(self.src_view, None);
+            }
+            if self.image != vk::Image::null() {
+                raw.destroy_image(self.image, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                raw.free_memory(self.memory, None);
+            }
+            if self.ahardware_buffer_ptr != 0 {
+                ndk_sys::AHardwareBuffer_release(
+                    self.ahardware_buffer_ptr as *mut ndk_sys::AHardwareBuffer,
+                );
+            }
+        }
     }
 }
 
@@ -1297,44 +1332,7 @@ impl super::Device {
             format_properties.sampler_ycbcr_conversion_components,
         );
 
-        // Step 1: build VkSamplerYcbcrConversion from suggested params + external format.
-        // Force RGB_IDENTITY + ITU_FULL + IDENTITY component swizzle so the
-        // sampler returns the raw Y plane byte on the R channel without any
-        // YCbCr→RGB matrix conversion. This is required for the bit-exact
-        // luma extract path. The implementation is allowed to override these
-        // (any host-supplied combination of ycbcrModel/Range is permitted with
-        // an external format), but components is ignored for external formats.
-        let mut external_format_for_conversion =
-            vk::ExternalFormatANDROID::default().external_format(external_format);
-        let conversion_info = vk::SamplerYcbcrConversionCreateInfo::default()
-            .format(vk::Format::UNDEFINED)
-            .ycbcr_model(vk::SamplerYcbcrModelConversion::YCBCR_IDENTITY)
-            .ycbcr_range(vk::SamplerYcbcrRange::ITU_FULL)
-            .components(vk::ComponentMapping {
-                r: vk::ComponentSwizzle::IDENTITY,
-                g: vk::ComponentSwizzle::IDENTITY,
-                b: vk::ComponentSwizzle::IDENTITY,
-                a: vk::ComponentSwizzle::IDENTITY,
-            })
-            .x_chroma_offset(format_properties.suggested_x_chroma_offset)
-            .y_chroma_offset(format_properties.suggested_y_chroma_offset)
-            .chroma_filter(vk::Filter::NEAREST)
-            .force_explicit_reconstruction(false)
-            .push_next(&mut external_format_for_conversion);
-        let ycbcr_conversion = unsafe {
-            self.shared
-                .raw
-                .create_sampler_ycbcr_conversion(&conversion_info, None)
-        }
-        .map_err(|err| {
-            log::error!(
-                "Android external-format AHB: vkCreateSamplerYcbcrConversion failed: {:?}",
-                err
-            );
-            super::map_host_device_oom_err(err)
-        })?;
-
-        // Step 2: create VkImage with format=UNDEFINED + ExternalFormatANDROID +
+        // Create VkImage with format=UNDEFINED + ExternalFormatANDROID +
         // ExternalMemoryImageCreateInfo + ImageFormatListInfo intentionally absent.
         let mut external_format_for_image =
             vk::ExternalFormatANDROID::default().external_format(external_format);
@@ -1365,11 +1363,6 @@ impl super::Device {
                     "Android external-format AHB: vkCreateImage(UNDEFINED+ExternalFormatANDROID) failed: {:?}",
                     err
                 );
-                unsafe {
-                    self.shared
-                        .raw
-                        .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None)
-                };
                 return Err(super::map_host_device_oom_and_ioca_err(err));
             }
         };
@@ -1400,9 +1393,6 @@ impl super::Device {
             Err(err) => {
                 unsafe {
                     self.shared.raw.destroy_image(image, None);
-                    self.shared
-                        .raw
-                        .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None);
                 }
                 return Err(err);
             }
@@ -1423,12 +1413,7 @@ impl super::Device {
                     "Android external-format AHB: vkAllocateMemory failed: {:?}",
                     err
                 );
-                unsafe {
-                    self.shared.raw.destroy_image(image, None);
-                    self.shared
-                        .raw
-                        .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None);
-                }
+                unsafe { self.shared.raw.destroy_image(image, None) };
                 return Err(super::map_host_device_oom_err(err));
             }
         };
@@ -1441,9 +1426,6 @@ impl super::Device {
             unsafe {
                 self.shared.raw.free_memory(memory, None);
                 self.shared.raw.destroy_image(image, None);
-                self.shared
-                    .raw
-                    .destroy_sampler_ycbcr_conversion(ycbcr_conversion, None);
             }
             return Err(super::map_host_device_oom_err(err));
         }
@@ -1451,7 +1433,7 @@ impl super::Device {
         Ok(super::AndroidExternalFormatImport {
             image,
             memory,
-            ycbcr_conversion,
+            ycbcr_conversion: vk::SamplerYcbcrConversion::null(),
             external_format,
             format_features: format_properties.format_features,
             width,
@@ -1958,6 +1940,75 @@ impl super::Device {
         Ok((context, false))
     }
 
+    #[cfg(target_os = "android")]
+    fn create_android_external_direct_import_entry(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+        width: u32,
+        height: u32,
+        label: Option<&str>,
+    ) -> Result<
+        (
+            AndroidExternalDirectImportEntry,
+            AndroidExternalResidualApplyContext,
+            bool,
+        ),
+        crate::DeviceError,
+    > {
+        let import = unsafe {
+            self.texture_from_android_hardware_buffer_external_format(
+                ahardware_buffer,
+                width,
+                height,
+                label,
+            )
+        }?;
+        let (context, context_cache_hit) = self.get_or_create_android_external_residual_apply_context(
+            import.external_format,
+            import.format_features,
+        )?;
+
+        let identity_contract = android_external_luma_identity_contract();
+        let mut src_view_ycbcr_info =
+            vk::SamplerYcbcrConversionInfo::default().conversion(context.ycbcr_conversion);
+        let src_view_info = vk::ImageViewCreateInfo::default()
+            .image(import.image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(vk::Format::UNDEFINED)
+            .components(identity_contract.components)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .push_next(&mut src_view_ycbcr_info);
+        let src_view = match unsafe { self.shared.raw.create_image_view(&src_view_info, None) } {
+            Ok(view) => view,
+            Err(err) => {
+                unsafe { self.destroy_android_external_format_import(import) };
+                return Err(super::map_host_device_oom_and_ioca_err(err));
+            }
+        };
+
+        Ok((
+            AndroidExternalDirectImportEntry {
+                ahardware_buffer_ptr: 0,
+                image: import.image,
+                memory: import.memory,
+                src_view,
+                external_format: import.external_format,
+                format_features: import.format_features,
+                width,
+                height,
+            },
+            context,
+            context_cache_hit,
+        ))
+    }
+
+    #[cfg(target_os = "android")]
     /// Sample one Android external-format `AHardwareBuffer` through a
     /// `VkSamplerYcbcrConversion` and write the resulting BT.601 luma into a
     /// single layer of an existing R8 destination image.
@@ -2460,63 +2511,18 @@ impl super::Device {
             return Err(crate::DeviceError::ResourceCreationFailed);
         }
 
-        let mut import = unsafe {
-            self.texture_from_android_hardware_buffer_external_format(
+        let raw = &self.shared.raw;
+        let (imported_entry, context, context_cache_hit) = self
+            .create_android_external_direct_import_entry(
                 ahardware_buffer,
                 width,
                 height,
                 label,
-            )
-        }?;
-        let raw = &self.shared.raw;
-        if import.ycbcr_conversion != vk::SamplerYcbcrConversion::null() {
-            unsafe {
-                raw.destroy_sampler_ycbcr_conversion(import.ycbcr_conversion, None);
-            }
-            import.ycbcr_conversion = vk::SamplerYcbcrConversion::null();
-        }
-        let (context, cache_hit) = self.get_or_create_android_external_residual_apply_context(
-            import.external_format,
-            import.format_features,
-        )?;
-
-        let identity_contract = android_external_luma_identity_contract();
-        let mut src_view = vk::ImageView::null();
+            )?;
         let descriptor_set = context.descriptor_sets.acquire_descriptor_set()?;
 
-        let cleanup = |src_view: vk::ImageView| unsafe {
-            if src_view != vk::ImageView::null() {
-                raw.destroy_image_view(src_view, None);
-            }
-        };
-
-        let mut src_view_ycbcr_info =
-            vk::SamplerYcbcrConversionInfo::default().conversion(context.ycbcr_conversion);
-        let src_view_info = vk::ImageViewCreateInfo::default()
-            .image(import.image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(vk::Format::UNDEFINED)
-            .components(identity_contract.components)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .push_next(&mut src_view_ycbcr_info);
-        src_view = match unsafe { raw.create_image_view(&src_view_info, None) } {
-            Ok(view) => view,
-            Err(err) => {
-                context.descriptor_sets.recycle_descriptor_set(descriptor_set);
-                cleanup(src_view);
-                unsafe { self.destroy_android_external_format_import(import) };
-                return Err(super::map_host_device_oom_and_ioca_err(err));
-            }
-        };
-
         let combined_image_info = [vk::DescriptorImageInfo::default()
-            .image_view(src_view)
+            .image_view(imported_entry.src_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let feats_buffer_info = [vk::DescriptorBufferInfo::default()
             .buffer(feats_buffer)
@@ -2527,7 +2533,7 @@ impl super::Device {
             .offset(q16_lut_buffer_offset)
             .range(q16_lut_buffer_range.unwrap_or(vk::WHOLE_SIZE))];
         let descriptor_bindings = ApplyFeatureResidualDescriptorBindings {
-            src_view: src_view.as_raw(),
+            src_view: imported_entry.src_view.as_raw(),
             feats_buffer: feats_buffer.as_raw(),
             feats_offset: feats_buffer_offset,
             feats_range: feats_buffer_range.unwrap_or(vk::WHOLE_SIZE),
@@ -2580,7 +2586,7 @@ impl super::Device {
                 .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
                 .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
                 .dst_queue_family_index(self.shared.queue_index)
-                .image(import.image)
+                .image(imported_entry.image)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -2645,6 +2651,21 @@ impl super::Device {
                 .buffer(feats_buffer)
                 .offset(feats_buffer_offset)
                 .size(feats_buffer_range.unwrap_or(vk::WHOLE_SIZE));
+            let src_release_barrier = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::empty())
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::UNDEFINED)
+                .src_queue_family_index(self.shared.queue_index)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                .image(imported_entry.image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
             unsafe {
                 raw.cmd_pipeline_barrier(
                     command_buffer,
@@ -2655,6 +2676,15 @@ impl super::Device {
                     &[feats_buffer_barrier_post],
                     &[],
                 );
+                raw.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[src_release_barrier],
+                );
             }
             Ok(())
         };
@@ -2664,27 +2694,20 @@ impl super::Device {
             Ok(()) => {
                 let raw_cleanup = raw.clone();
                 let descriptor_sets = Arc::clone(&context.descriptor_sets);
+                let import_cleanup = imported_entry;
                 let deferred_cleanup: super::AndroidExternalFormatExtractionCleanup =
-                    std::boxed::Box::new(move || unsafe {
+                    std::boxed::Box::new(move || {
                         descriptor_sets.recycle_descriptor_set(descriptor_set);
-                        if src_view != vk::ImageView::null() {
-                            raw_cleanup.destroy_image_view(src_view, None);
-                        }
-                        raw_cleanup.destroy_image(import.image, None);
-                        raw_cleanup.free_memory(import.memory, None);
-                        if import.ycbcr_conversion != vk::SamplerYcbcrConversion::null() {
-                            raw_cleanup.destroy_sampler_ycbcr_conversion(import.ycbcr_conversion, None);
-                        }
+                        unsafe { import_cleanup.destroy(&raw_cleanup) };
                     });
                 Ok(super::AndroidExternalFormatDirectApplyResult {
                     cleanup: deferred_cleanup,
-                    cache_hit,
+                    cache_hit: context_cache_hit,
                 })
             }
             Err(err) => {
                 context.descriptor_sets.recycle_descriptor_set(descriptor_set);
-                cleanup(src_view);
-                unsafe { self.destroy_android_external_format_import(import) };
+                unsafe { imported_entry.destroy(raw) };
                 Err(err)
             }
         }
