@@ -118,12 +118,93 @@ impl AndroidExternalLumaExtractorContext {
 }
 
 #[cfg(target_os = "android")]
+struct AndroidExternalResidualApplyDescriptorPool {
+    raw: ash::Device,
+    pool: vk::DescriptorPool,
+    descriptor_set_layout: vk::DescriptorSetLayout,
+    state: Mutex<AndroidExternalResidualApplyDescriptorPoolState>,
+}
+
+#[cfg(target_os = "android")]
+struct AndroidExternalResidualApplyDescriptorPoolState {
+    allocated_sets: u32,
+    free_sets: Vec<vk::DescriptorSet>,
+}
+
+#[cfg(target_os = "android")]
+impl AndroidExternalResidualApplyDescriptorPool {
+    fn create(
+        raw: &ash::Device,
+        descriptor_set_layout: vk::DescriptorSetLayout,
+        max_sets: u32,
+    ) -> Result<Self, crate::DeviceError> {
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: max_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: max_sets.saturating_mul(2),
+            },
+        ];
+        let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(max_sets)
+            .pool_sizes(&pool_sizes);
+        let pool = unsafe { raw.create_descriptor_pool(&descriptor_pool_info, None) }
+            .map_err(super::map_host_device_oom_err)?;
+
+        Ok(Self {
+            raw: raw.clone(),
+            pool,
+            descriptor_set_layout,
+            state: Mutex::new(AndroidExternalResidualApplyDescriptorPoolState {
+                allocated_sets: 0,
+                free_sets: Vec::new(),
+            }),
+        })
+    }
+
+    fn acquire_descriptor_set(&self) -> Result<vk::DescriptorSet, crate::DeviceError> {
+        let mut state = self.state.lock();
+        if let Some(set) = state.free_sets.pop() {
+            return Ok(set);
+        }
+
+        let descriptor_set_layouts = [self.descriptor_set_layout];
+        let descriptor_set_alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.pool)
+            .set_layouts(&descriptor_set_layouts);
+        let descriptor_set = unsafe { self.raw.allocate_descriptor_sets(&descriptor_set_alloc_info) }
+            .map_err(super::map_host_device_oom_err)?
+            .into_iter()
+            .next()
+            .ok_or(crate::DeviceError::ResourceCreationFailed)?;
+        state.allocated_sets = state.allocated_sets.saturating_add(1);
+        Ok(descriptor_set)
+    }
+
+    fn recycle_descriptor_set(&self, descriptor_set: vk::DescriptorSet) {
+        self.state.lock().free_sets.push(descriptor_set);
+    }
+
+    unsafe fn destroy(&self) {
+        unsafe {
+            if self.pool != vk::DescriptorPool::null() {
+                self.raw.destroy_descriptor_pool(self.pool, None);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
 #[derive(Clone)]
 pub(crate) struct AndroidExternalResidualApplyContext {
     raw: ash::Device,
     pub(crate) ycbcr_conversion: vk::SamplerYcbcrConversion,
     pub(crate) sampler: vk::Sampler,
     pub(crate) descriptor_set_layout: vk::DescriptorSetLayout,
+    descriptor_sets: Arc<AndroidExternalResidualApplyDescriptorPool>,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) shader_module: vk::ShaderModule,
     pub(crate) pipeline: vk::Pipeline,
@@ -139,6 +220,7 @@ impl AndroidExternalResidualApplyContext {
             if self.shader_module != vk::ShaderModule::null() {
                 self.raw.destroy_shader_module(self.shader_module, None);
             }
+            self.descriptor_sets.destroy();
             if self.pipeline_layout != vk::PipelineLayout::null() {
                 self.raw.destroy_pipeline_layout(self.pipeline_layout, None);
             }
@@ -1536,7 +1618,8 @@ impl super::Device {
         external_format: u64,
     ) -> Result<AndroidExternalResidualApplyContext, crate::DeviceError> {
         use super::android_ahb_residual_apply::{
-            apply_feature_residual_spirv_words, APPLY_FEATURE_RESIDUAL_PUSH_CONSTANTS_MAX_SIZE,
+            apply_feature_residual_spirv_words, APPLY_FEATURE_RESIDUAL_DESCRIPTOR_SET_CAPACITY,
+            APPLY_FEATURE_RESIDUAL_PUSH_CONSTANTS_MAX_SIZE,
         };
 
         let raw = &self.shared.raw;
@@ -1547,18 +1630,23 @@ impl super::Device {
         let mut pipeline_layout = vk::PipelineLayout::null();
         let mut shader_module = vk::ShaderModule::null();
         let mut pipeline = vk::Pipeline::null();
+        let mut descriptor_sets = None;
 
         let cleanup = |ycbcr_conversion: vk::SamplerYcbcrConversion,
                        sampler: vk::Sampler,
                        descriptor_set_layout: vk::DescriptorSetLayout,
                        pipeline_layout: vk::PipelineLayout,
                        shader_module: vk::ShaderModule,
+                       descriptor_sets: Option<AndroidExternalResidualApplyDescriptorPool>,
                        pipeline: vk::Pipeline| unsafe {
             if pipeline != vk::Pipeline::null() {
                 raw.destroy_pipeline(pipeline, None);
             }
             if shader_module != vk::ShaderModule::null() {
                 raw.destroy_shader_module(shader_module, None);
+            }
+            if let Some(descriptor_sets) = descriptor_sets {
+                descriptor_sets.destroy();
             }
             if pipeline_layout != vk::PipelineLayout::null() {
                 raw.destroy_pipeline_layout(pipeline_layout, None);
@@ -1613,6 +1701,7 @@ impl super::Device {
                     descriptor_set_layout,
                     pipeline_layout,
                     shader_module,
+                    descriptor_sets,
                     pipeline,
                 );
                 return Err(super::map_host_device_oom_err(err));
@@ -1648,11 +1737,18 @@ impl super::Device {
                     descriptor_set_layout,
                     pipeline_layout,
                     shader_module,
+                    descriptor_sets,
                     pipeline,
                 );
                 return Err(super::map_host_device_oom_err(err));
             }
         };
+
+        descriptor_sets = Some(AndroidExternalResidualApplyDescriptorPool::create(
+            raw,
+            descriptor_set_layout,
+            APPLY_FEATURE_RESIDUAL_DESCRIPTOR_SET_CAPACITY,
+        )?);
 
         let set_layouts = [descriptor_set_layout];
         let push_constant_ranges = [vk::PushConstantRange::default()
@@ -1671,6 +1767,7 @@ impl super::Device {
                     descriptor_set_layout,
                     pipeline_layout,
                     shader_module,
+                    descriptor_sets,
                     pipeline,
                 );
                 return Err(super::map_host_device_oom_err(err));
@@ -1688,6 +1785,7 @@ impl super::Device {
                     descriptor_set_layout,
                     pipeline_layout,
                     shader_module,
+                    descriptor_sets,
                     pipeline,
                 );
                 return Err(super::map_host_device_oom_err(err));
@@ -1713,6 +1811,7 @@ impl super::Device {
                     descriptor_set_layout,
                     pipeline_layout,
                     shader_module,
+                    descriptor_sets,
                     pipeline,
                 );
                 return Err(super::map_host_device_oom_err(err));
@@ -1724,6 +1823,7 @@ impl super::Device {
             ycbcr_conversion,
             sampler,
             descriptor_set_layout,
+            descriptor_sets: Arc::new(descriptor_sets.ok_or(crate::DeviceError::ResourceCreationFailed)?),
             pipeline_layout,
             shader_module,
             pipeline,
@@ -2282,12 +2382,9 @@ impl super::Device {
 
         let identity_contract = android_external_luma_identity_contract();
         let mut src_view = vk::ImageView::null();
-        let mut descriptor_pool = vk::DescriptorPool::null();
+        let descriptor_set = context.descriptor_sets.acquire_descriptor_set()?;
 
-        let cleanup = |src_view: vk::ImageView, descriptor_pool: vk::DescriptorPool| unsafe {
-            if descriptor_pool != vk::DescriptorPool::null() {
-                raw.destroy_descriptor_pool(descriptor_pool, None);
-            }
+        let cleanup = |src_view: vk::ImageView| unsafe {
             if src_view != vk::ImageView::null() {
                 raw.destroy_image_view(src_view, None);
             }
@@ -2311,44 +2408,10 @@ impl super::Device {
         src_view = match unsafe { raw.create_image_view(&src_view_info, None) } {
             Ok(view) => view,
             Err(err) => {
-                cleanup(src_view, descriptor_pool);
+                context.descriptor_sets.recycle_descriptor_set(descriptor_set);
+                cleanup(src_view);
                 unsafe { self.destroy_android_external_format_import(import) };
                 return Err(super::map_host_device_oom_and_ioca_err(err));
-            }
-        };
-
-        let pool_sizes = [
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 1,
-            },
-            vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: 2,
-            },
-        ];
-        let descriptor_pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
-            .pool_sizes(&pool_sizes);
-        descriptor_pool = match unsafe { raw.create_descriptor_pool(&descriptor_pool_info, None) } {
-            Ok(pool) => pool,
-            Err(err) => {
-                cleanup(src_view, descriptor_pool);
-                unsafe { self.destroy_android_external_format_import(import) };
-                return Err(super::map_host_device_oom_err(err));
-            }
-        };
-
-        let descriptor_set_layouts_for_alloc = [context.descriptor_set_layout];
-        let descriptor_set_alloc_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(descriptor_pool)
-            .set_layouts(&descriptor_set_layouts_for_alloc);
-        let descriptor_set = match unsafe { raw.allocate_descriptor_sets(&descriptor_set_alloc_info) } {
-            Ok(sets) => sets[0],
-            Err(err) => {
-                cleanup(src_view, descriptor_pool);
-                unsafe { self.destroy_android_external_format_import(import) };
-                return Err(super::map_host_device_oom_err(err));
             }
         };
 
@@ -2472,11 +2535,10 @@ impl super::Device {
         match result {
             Ok(()) => {
                 let raw_cleanup = raw.clone();
+                let descriptor_sets = Arc::clone(&context.descriptor_sets);
                 let deferred_cleanup: super::AndroidExternalFormatExtractionCleanup =
                     std::boxed::Box::new(move || unsafe {
-                        if descriptor_pool != vk::DescriptorPool::null() {
-                            raw_cleanup.destroy_descriptor_pool(descriptor_pool, None);
-                        }
+                        descriptor_sets.recycle_descriptor_set(descriptor_set);
                         if src_view != vk::ImageView::null() {
                             raw_cleanup.destroy_image_view(src_view, None);
                         }
@@ -2492,7 +2554,8 @@ impl super::Device {
                 })
             }
             Err(err) => {
-                cleanup(src_view, descriptor_pool);
+                context.descriptor_sets.recycle_descriptor_set(descriptor_set);
+                cleanup(src_view);
                 unsafe { self.destroy_android_external_format_import(import) };
                 Err(err)
             }
