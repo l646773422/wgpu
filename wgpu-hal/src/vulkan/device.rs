@@ -159,6 +159,11 @@ impl AndroidExternalResidualApplyDescriptorPoolState {
     ) {
         self.cached_bindings.insert(descriptor_set.as_raw(), bindings);
     }
+
+    fn recycle_descriptor_set(&mut self, descriptor_set: vk::DescriptorSet) {
+        self.cached_bindings.remove(&descriptor_set.as_raw());
+        self.free_sets.push(descriptor_set);
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -251,7 +256,7 @@ impl AndroidExternalResidualApplyDescriptorPool {
     }
 
     fn recycle_descriptor_set(&self, descriptor_set: vk::DescriptorSet) {
-        self.state.lock().free_sets.push(descriptor_set);
+        self.state.lock().recycle_descriptor_set(descriptor_set);
     }
 
     fn plan_descriptor_writes(
@@ -648,6 +653,36 @@ mod tests {
         assert!(third_plan.src_view_changed);
         assert!(third_plan.feats_buffer_changed);
         assert!(third_plan.q16_lut_buffer_changed);
+    }
+
+    #[test]
+    fn descriptor_pool_state_rewrites_bindings_after_descriptor_set_reuse() {
+        let mut state = AndroidExternalResidualApplyDescriptorPoolState {
+            allocated_sets: 0,
+            free_sets: Vec::new(),
+            cached_bindings: hashbrown::HashMap::new(),
+        };
+        let bindings = ApplyFeatureResidualDescriptorBindings {
+            src_view: 11,
+            feats_buffer: 21,
+            feats_offset: 31,
+            feats_range: 41,
+            q16_lut_buffer: 51,
+            q16_lut_offset: 61,
+            q16_lut_range: 71,
+        };
+
+        let descriptor_set = vk::DescriptorSet::from_raw(1);
+
+        state.remember_descriptor_bindings(descriptor_set, bindings);
+
+        // Simulate the descriptor set being recycled and then handed out again.
+        state.recycle_descriptor_set(descriptor_set);
+
+        let plan = state.plan_descriptor_writes(descriptor_set, bindings);
+        assert!(plan.src_view_changed);
+        assert!(plan.feats_buffer_changed);
+        assert!(plan.q16_lut_buffer_changed);
     }
 }
 
