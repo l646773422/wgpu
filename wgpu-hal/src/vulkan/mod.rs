@@ -889,6 +889,9 @@ pub struct AndroidExternalFormatExtractionResult {
 pub struct AndroidExternalFormatDirectApplyResult {
     pub cleanup: AndroidExternalFormatExtractionCleanup,
     pub cache_hit: bool,
+    pub descriptor_sets_allocated: u32,
+    pub descriptor_sets_in_use: u32,
+    pub context_cache_entries: u32,
 }
 
 #[derive(Debug)]

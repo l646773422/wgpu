@@ -141,6 +141,14 @@ struct AndroidExternalResidualApplyDescriptorPoolState {
 
 #[cfg(any(test, target_os = "android"))]
 impl AndroidExternalResidualApplyDescriptorPoolState {
+    fn pressure(&self) -> (u32, u32) {
+        let free_sets = u32::try_from(self.free_sets.len()).unwrap_or(u32::MAX);
+        (
+            self.allocated_sets,
+            self.allocated_sets.saturating_sub(free_sets),
+        )
+    }
+
     fn plan_descriptor_writes(
         &self,
         descriptor_set: vk::DescriptorSet,
@@ -257,6 +265,10 @@ impl AndroidExternalResidualApplyDescriptorPool {
 
     fn recycle_descriptor_set(&self, descriptor_set: vk::DescriptorSet) {
         self.state.lock().recycle_descriptor_set(descriptor_set);
+    }
+
+    fn pressure(&self) -> (u32, u32) {
+        self.state.lock().pressure()
     }
 
     fn plan_descriptor_writes(
@@ -683,6 +695,19 @@ mod tests {
         assert!(plan.src_view_changed);
         assert!(plan.feats_buffer_changed);
         assert!(plan.q16_lut_buffer_changed);
+    }
+
+    #[test]
+    fn descriptor_pool_pressure_distinguishes_allocated_and_in_use_sets() {
+        let mut state = AndroidExternalResidualApplyDescriptorPoolState {
+            allocated_sets: 3,
+            free_sets: vec![vk::DescriptorSet::from_raw(1)],
+            cached_bindings: hashbrown::HashMap::new(),
+        };
+        assert_eq!(state.pressure(), (3, 2));
+
+        state.recycle_descriptor_set(vk::DescriptorSet::from_raw(2));
+        assert_eq!(state.pressure(), (3, 1));
     }
 }
 
@@ -1285,6 +1310,48 @@ impl super::Device {
 
         let expected_format = self.shared.private_caps.map_texture_format(format);
         Ok(format_properties.external_format == 0 && format_properties.format == expected_format)
+    }
+
+    /// Returns whether an Android hardware buffer exposes an opaque Vulkan
+    /// external format suitable for sampler-YCbCr import.
+    ///
+    /// # Safety
+    ///
+    /// `ahardware_buffer` must point to a live AHardwareBuffer for the duration
+    /// of this query.
+    #[cfg(target_os = "android")]
+    pub unsafe fn supports_android_hardware_buffer_external_format(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+    ) -> Result<bool, crate::DeviceError> {
+        if ahardware_buffer.is_null()
+            || !self
+                .enabled_device_extensions()
+                .contains(&ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            return Ok(false);
+        }
+
+        let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
+            &self.shared.instance.raw,
+            &self.shared.raw,
+        );
+        let mut format_properties = vk::AndroidHardwareBufferFormatPropertiesANDROID::default();
+        let mut hardware_buffer_properties = vk::AndroidHardwareBufferPropertiesANDROID::default()
+            .push_next(&mut format_properties);
+        unsafe {
+            ahb_loader.get_android_hardware_buffer_properties(
+                ahardware_buffer.cast(),
+                &mut hardware_buffer_properties,
+            )
+        }
+        .map_err(super::map_host_device_oom_err)?;
+
+        Ok(format_properties.external_format != 0
+            && format_properties.format == vk::Format::UNDEFINED
+            && format_properties
+                .format_features
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE))
     }
 
     /// External-format Android `AHardwareBuffer` import. This path is used by
@@ -2560,6 +2627,15 @@ impl super::Device {
                 label,
             )?;
         let descriptor_set = context.descriptor_sets.acquire_descriptor_set()?;
+        let (descriptor_sets_allocated, descriptor_sets_in_use) =
+            context.descriptor_sets.pressure();
+        let context_cache_entries = u32::try_from(
+            self.shared
+                .android_external_residual_apply_contexts
+                .lock()
+                .len(),
+        )
+        .unwrap_or(u32::MAX);
 
         let combined_image_info = [vk::DescriptorImageInfo::default()
             .image_view(imported_entry.src_view)
@@ -2710,6 +2786,9 @@ impl super::Device {
                 Ok(super::AndroidExternalFormatDirectApplyResult {
                     cleanup: deferred_cleanup,
                     cache_hit: context_cache_hit,
+                    descriptor_sets_allocated,
+                    descriptor_sets_in_use,
+                    context_cache_entries,
                 })
             }
             Err(err) => {
