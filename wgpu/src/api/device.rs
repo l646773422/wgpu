@@ -310,6 +310,42 @@ impl Device {
         }
     }
 
+    /// Creates a texture from a wgpu-hal texture that has already been initialized for
+    /// shader-resource use.
+    ///
+    /// # Safety
+    ///
+    /// - `hal_texture` must be created from this device internal handle.
+    /// - `hal_texture` must be created respecting `desc`.
+    /// - `hal_texture` must be initialized and currently in the backend state used for
+    ///   [`TextureUsages::TEXTURE_BINDING`].
+    #[cfg(wgpu_core)]
+    #[must_use]
+    pub unsafe fn create_texture_from_hal_initialized_for_resource<A: wgc::hal_api::HalApi>(
+        &self,
+        hal_texture: A::Texture,
+        desc: &TextureDescriptor<'_>,
+    ) -> Texture {
+        let texture = unsafe {
+            let core_device = self.inner.as_core();
+            core_device
+                .context
+                .create_texture_from_hal_initialized_for_resource::<A>(
+                    hal_texture,
+                    core_device,
+                    desc,
+                )
+        };
+        Texture {
+            inner: texture.into(),
+            descriptor: TextureDescriptor {
+                label: None,
+                view_formats: &[],
+                ..desc.clone()
+            },
+        }
+    }
+
     /// Creates a [`Buffer`] from a wgpu-hal Buffer.
     ///
     /// # Safety

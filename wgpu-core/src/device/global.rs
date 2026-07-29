@@ -377,6 +377,51 @@ impl Global {
 
     /// # Safety
     ///
+    /// - `hal_texture` must be created from `device_id` corresponding raw handle.
+    /// - `hal_texture` must be created respecting `desc`.
+    /// - `hal_texture` must be initialized and currently available for shader-resource use.
+    pub unsafe fn create_texture_from_hal_initialized_for_resource(
+        &self,
+        hal_texture: Box<dyn hal::DynTexture>,
+        device_id: DeviceId,
+        desc: &resource::TextureDescriptor,
+        id_in: Option<id::TextureId>,
+    ) -> (id::TextureId, Option<resource::CreateTextureError>) {
+        profiling::scope!("Device::create_texture_from_hal_initialized_for_resource");
+
+        let hub = &self.hub;
+        let fid = hub.textures.prepare(id_in);
+
+        let error = 'error: {
+            let device = self.hub.devices.get(device_id);
+
+            // NB: Any change done through the raw texture handle will not be
+            // recorded in the replay.
+            #[cfg(feature = "trace")]
+            if let Some(ref mut trace) = *device.trace.lock() {
+                trace.add(trace::Action::CreateTexture(fid.id(), desc.clone()));
+            }
+
+            let texture = match device.create_texture_from_hal_initialized_for_resource(
+                hal_texture,
+                desc,
+            ) {
+                Ok(texture) => texture,
+                Err(error) => break 'error error,
+            };
+
+            let id = fid.assign(Fallible::Valid(texture));
+            api_log!("Device::create_texture({desc:?}) -> {id:?}");
+
+            return (id, None);
+        };
+
+        let id = fid.assign(Fallible::Invalid(Arc::new(desc.label.to_string())));
+        (id, Some(error))
+    }
+
+    /// # Safety
+    ///
     /// - `hal_buffer` must be created from `device_id` corresponding raw handle.
     /// - `hal_buffer` must be created respecting `desc`
     /// - `hal_buffer` must be initialized

@@ -762,6 +762,31 @@ impl Device {
         hal_texture: Box<dyn hal::DynTexture>,
         desc: &resource::TextureDescriptor,
     ) -> Result<Arc<Texture>, resource::CreateTextureError> {
+        self.create_texture_from_hal_with_initial_usage(
+            hal_texture,
+            desc,
+            wgt::TextureUses::UNINITIALIZED,
+        )
+    }
+
+    pub(crate) fn create_texture_from_hal_initialized_for_resource(
+        self: &Arc<Self>,
+        hal_texture: Box<dyn hal::DynTexture>,
+        desc: &resource::TextureDescriptor,
+    ) -> Result<Arc<Texture>, resource::CreateTextureError> {
+        self.create_texture_from_hal_with_initial_usage(
+            hal_texture,
+            desc,
+            wgt::TextureUses::RESOURCE,
+        )
+    }
+
+    fn create_texture_from_hal_with_initial_usage(
+        self: &Arc<Self>,
+        hal_texture: Box<dyn hal::DynTexture>,
+        desc: &resource::TextureDescriptor,
+        initial_usage: wgt::TextureUses,
+    ) -> Result<Arc<Texture>, resource::CreateTextureError> {
         let format_features = self
             .describe_format_features(desc.format)
             .map_err(|error| resource::CreateTextureError::MissingFeatures(desc.format, error))?;
@@ -783,7 +808,7 @@ impl Device {
         self.trackers
             .lock()
             .textures
-            .insert_single(&texture, wgt::TextureUses::UNINITIALIZED);
+            .insert_single(&texture, initial_usage);
 
         Ok(texture)
     }

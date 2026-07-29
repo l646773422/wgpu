@@ -164,6 +164,36 @@ impl ContextWgpuCore {
         }
     }
 
+    pub unsafe fn create_texture_from_hal_initialized_for_resource<A: wgc::hal_api::HalApi>(
+        &self,
+        hal_texture: A::Texture,
+        device: &CoreDevice,
+        desc: &TextureDescriptor<'_>,
+    ) -> CoreTexture {
+        let descriptor = desc.map_label_and_view_formats(|l| l.map(Borrowed), |v| v.to_vec());
+        let (id, error) = unsafe {
+            self.0.create_texture_from_hal_initialized_for_resource(
+                Box::new(hal_texture),
+                device.id,
+                &descriptor,
+                None,
+            )
+        };
+        if let Some(cause) = error {
+            self.handle_error(
+                &device.error_sink,
+                cause,
+                desc.label,
+                "Device::create_texture_from_hal_initialized_for_resource",
+            );
+        }
+        CoreTexture {
+            context: self.clone(),
+            id,
+            error_sink: Arc::clone(&device.error_sink),
+        }
+    }
+
     pub unsafe fn create_buffer_from_hal<A: wgc::hal_api::HalApi>(
         &self,
         hal_buffer: A::Buffer,
