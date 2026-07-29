@@ -160,4 +160,37 @@ mod tests {
         assert!(!plan.feats_buffer_changed);
         assert!(plan.q16_lut_buffer_changed);
     }
+
+    #[test]
+    fn descriptor_write_plan_treats_nonzero_offsets_and_ranges_as_binding_identity() {
+        let previous = ApplyFeatureResidualDescriptorBindings {
+            src_view: 1,
+            feats_buffer: 2,
+            feats_offset: 256,
+            feats_range: 4096,
+            q16_lut_buffer: 3,
+            q16_lut_offset: 128,
+            q16_lut_range: 1024,
+        };
+
+        let feats_offset_plan = plan_feature_residual_descriptor_writes(
+            Some(previous),
+            ApplyFeatureResidualDescriptorBindings {
+                feats_offset: 512,
+                ..previous
+            },
+        );
+        assert!(feats_offset_plan.feats_buffer_changed);
+        assert!(!feats_offset_plan.q16_lut_buffer_changed);
+
+        let q16_range_plan = plan_feature_residual_descriptor_writes(
+            Some(previous),
+            ApplyFeatureResidualDescriptorBindings {
+                q16_lut_range: 2048,
+                ..previous
+            },
+        );
+        assert!(!q16_range_plan.feats_buffer_changed);
+        assert!(q16_range_plan.q16_lut_buffer_changed);
+    }
 }

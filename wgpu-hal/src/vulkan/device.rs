@@ -2487,6 +2487,11 @@ impl super::Device {
     ///
     /// - `ahardware_buffer`, `feats_buffer`, and `q16_lut_buffer` must remain valid until the
     ///   returned cleanup callback is invoked after later queue completion on the same queue.
+    /// - The caller must use `wgpu::CommandEncoder::transition_resources` to declare
+    ///   `feats_buffer` as `STORAGE_READ_WRITE` and `q16_lut_buffer` as
+    ///   `STORAGE_READ_ONLY` immediately before this command, then repeat the unordered
+    ///   `STORAGE_READ_WRITE` transition for `feats_buffer` immediately afterward. Those
+    ///   declarations provide the managed-buffer barriers and keep wgpu's tracker state exact.
     /// - `push_constants_bytes.len()` must be non-zero, <= 80, and a multiple of 4.
     #[cfg(target_os = "android")]
     pub unsafe fn record_feature_residual_from_external_format_ahb(
@@ -2629,22 +2634,6 @@ impl super::Device {
                     base_array_layer: 0,
                     layer_count: 1,
                 });
-            let q16_buffer_barrier = vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(q16_lut_buffer)
-                .offset(q16_lut_buffer_offset)
-                .size(q16_lut_buffer_range.unwrap_or(vk::WHOLE_SIZE));
-            let feats_buffer_barrier_pre = vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(feats_buffer)
-                .offset(feats_buffer_offset)
-                .size(feats_buffer_range.unwrap_or(vk::WHOLE_SIZE));
             unsafe {
                 raw.cmd_pipeline_barrier(
                     command_buffer,
@@ -2652,7 +2641,7 @@ impl super::Device {
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
                     &[],
-                    &[q16_buffer_barrier, feats_buffer_barrier_pre],
+                    &[],
                     &[src_barrier],
                 );
                 raw.cmd_bind_pipeline(
@@ -2678,14 +2667,6 @@ impl super::Device {
                 raw.cmd_dispatch(command_buffer, dispatch_x, dispatch_y, dispatch_z);
             }
 
-            let feats_buffer_barrier_post = vk::BufferMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .buffer(feats_buffer)
-                .offset(feats_buffer_offset)
-                .size(feats_buffer_range.unwrap_or(vk::WHOLE_SIZE));
             let src_release_barrier = vk::ImageMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_READ)
                 .dst_access_mask(vk::AccessFlags::empty())
@@ -2702,15 +2683,6 @@ impl super::Device {
                     layer_count: 1,
                 });
             unsafe {
-                raw.cmd_pipeline_barrier(
-                    command_buffer,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[feats_buffer_barrier_post],
-                    &[],
-                );
                 raw.cmd_pipeline_barrier(
                     command_buffer,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
