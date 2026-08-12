@@ -836,6 +836,10 @@ impl Drop for Queue {
 pub struct Buffer {
     raw: vk::Buffer,
     block: Option<Mutex<gpu_alloc::MemoryBlock<vk::DeviceMemory>>>,
+    external_memory: Option<vk::DeviceMemory>,
+    external_memory_size: u64,
+    #[cfg(target_os = "android")]
+    ahardware_buffer_ptr: usize,
 }
 
 impl crate::DynBuffer for Buffer {}

@@ -2959,6 +2959,154 @@ impl super::Device {
         })
     }
 
+    /// Imports a BLOB AHardwareBuffer as an externally owned Vulkan buffer.
+    ///
+    /// The returned HAL buffer owns one acquired AHardwareBuffer reference and the imported
+    /// `VkDeviceMemory`. Destroying the HAL buffer releases both after destroying `VkBuffer`.
+    ///
+    /// # Safety
+    ///
+    /// - Vulkan must have `VK_ANDROID_external_memory_android_hardware_buffer` enabled.
+    /// - `ahardware_buffer` must point to a live BLOB AHardwareBuffer whose allocation is at
+    ///   least `desc.size` bytes and includes `AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER`.
+    /// - The caller must not map the resulting buffer through wgpu.
+    #[cfg(target_os = "android")]
+    pub unsafe fn buffer_from_android_hardware_buffer(
+        &self,
+        ahardware_buffer: *mut ndk_sys::AHardwareBuffer,
+        desc: &crate::BufferDescriptor,
+    ) -> Result<super::Buffer, crate::DeviceError> {
+        if ahardware_buffer.is_null() || desc.size == 0 {
+            log::error!("Android AHB buffer import requires a non-null buffer and non-zero size");
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if desc
+            .usage
+            .intersects(wgt::BufferUses::MAP_READ | wgt::BufferUses::MAP_WRITE)
+        {
+            log::error!("Android AHB buffer imports cannot be mapped through wgpu");
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+        if !self
+            .enabled_device_extensions()
+            .contains(&ash::android::external_memory_android_hardware_buffer::NAME)
+        {
+            log::error!(
+                "Vulkan device did not enable VK_ANDROID_external_memory_android_hardware_buffer"
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        let mut ahb_desc: ndk_sys::AHardwareBuffer_Desc = unsafe { mem::zeroed() };
+        unsafe { ndk_sys::AHardwareBuffer_describe(ahardware_buffer, &mut ahb_desc) };
+        let blob_format = ndk_sys::AHardwareBuffer_Format::AHARDWAREBUFFER_FORMAT_BLOB.0;
+        let gpu_buffer_usage =
+            ndk_sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER.0;
+        if ahb_desc.format != blob_format
+            || ahb_desc.height != 1
+            || ahb_desc.layers != 1
+            || u64::from(ahb_desc.width) < desc.size
+            || ahb_desc.usage & u64::from(gpu_buffer_usage) == 0
+        {
+            log::error!(
+                "Android AHB buffer import received incompatible descriptor: width={} height={} layers={} format={} usage={:#x}, requested size={}",
+                ahb_desc.width,
+                ahb_desc.height,
+                ahb_desc.layers,
+                ahb_desc.format,
+                ahb_desc.usage,
+                desc.size
+            );
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        let ahb_loader = ash::android::external_memory_android_hardware_buffer::Device::new(
+            &self.shared.instance.raw,
+            &self.shared.raw,
+        );
+        let mut hardware_buffer_properties = vk::AndroidHardwareBufferPropertiesANDROID::default();
+        unsafe {
+            ahb_loader.get_android_hardware_buffer_properties(
+                ahardware_buffer.cast(),
+                &mut hardware_buffer_properties,
+            )
+        }
+        .map_err(super::map_host_device_oom_err)?;
+
+        let mut external_info = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let buffer_info = vk::BufferCreateInfo::default()
+            .push_next(&mut external_info)
+            .size(desc.size)
+            .usage(conv::map_buffer_usage(desc.usage))
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let raw = unsafe { self.shared.raw.create_buffer(&buffer_info, None) }
+            .map_err(super::map_host_device_oom_and_ioca_err)?;
+        let requirements = unsafe { self.shared.raw.get_buffer_memory_requirements(raw) };
+        if requirements.size > hardware_buffer_properties.allocation_size {
+            log::error!(
+                "Android AHB allocation {} is smaller than Vulkan buffer requirement {}",
+                hardware_buffer_properties.allocation_size,
+                requirements.size
+            );
+            unsafe { self.shared.raw.destroy_buffer(raw, None) };
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        }
+
+        let memory_type_bits =
+            requirements.memory_type_bits & hardware_buffer_properties.memory_type_bits;
+        let Some(memory_type_index) =
+            self.find_memory_type_index(memory_type_bits, vk::MemoryPropertyFlags::empty())
+        else {
+            log::error!(
+                "Android AHB buffer import found no compatible memory type for bits {:#x}",
+                memory_type_bits
+            );
+            unsafe { self.shared.raw.destroy_buffer(raw, None) };
+            return Err(crate::DeviceError::ResourceCreationFailed);
+        };
+
+        let mut dedicated_info = vk::MemoryDedicatedAllocateInfo::default().buffer(raw);
+        let mut import_info = vk::ImportAndroidHardwareBufferInfoANDROID::default()
+            .buffer(ahardware_buffer.cast());
+        let allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(hardware_buffer_properties.allocation_size)
+            .memory_type_index(memory_type_index as _)
+            .push_next(&mut dedicated_info)
+            .push_next(&mut import_info);
+        let memory = match unsafe { self.shared.raw.allocate_memory(&allocate_info, None) } {
+            Ok(memory) => memory,
+            Err(err) => {
+                unsafe { self.shared.raw.destroy_buffer(raw, None) };
+                return Err(super::map_host_device_oom_err(err));
+            }
+        };
+        if let Err(err) = unsafe { self.shared.raw.bind_buffer_memory(raw, memory, 0) } {
+            unsafe {
+                self.shared.raw.free_memory(memory, None);
+                self.shared.raw.destroy_buffer(raw, None);
+            }
+            return Err(super::map_host_device_oom_and_ioca_err(err));
+        }
+
+        unsafe { ndk_sys::AHardwareBuffer_acquire(ahardware_buffer) };
+        if let Some(label) = desc.label {
+            unsafe { self.shared.set_object_name(raw, label) };
+        }
+        self.counters
+            .buffer_memory
+            .add(hardware_buffer_properties.allocation_size as isize);
+        self.counters.buffers.add(1);
+
+        Ok(super::Buffer {
+            raw,
+            block: None,
+            external_memory: Some(memory),
+            external_memory_size: hardware_buffer_properties.allocation_size,
+            ahardware_buffer_ptr: ahardware_buffer as usize,
+        })
+    }
+
     /// # Safety
     ///
     /// - `vk_buffer`'s memory must be managed by the caller
@@ -2967,6 +3115,10 @@ impl super::Device {
         super::Buffer {
             raw: vk_buffer,
             block: None,
+            external_memory: None,
+            external_memory_size: 0,
+            #[cfg(target_os = "android")]
+            ahardware_buffer_ptr: 0,
         }
     }
 
@@ -3117,6 +3269,42 @@ impl super::Device {
         self.shared.raw_queue
     }
 
+    /// Submits one externally recorded command buffer to wgpu's Vulkan queue while sharing the
+    /// same host-side serialization lock as normal wgpu submissions and presentation.
+    ///
+    /// # Safety
+    ///
+    /// `command_buffer` must be executable, allocated for [`Self::queue_family_index`], and all
+    /// resources referenced by it must remain alive until the submission completes. `fence` must
+    /// either be null or a valid unsignaled fence created by this device.
+    #[cfg(target_os = "android")]
+    pub unsafe fn submit_external_command_buffer(
+        &self,
+        command_buffer: vk::CommandBuffer,
+        fence: vk::Fence,
+    ) -> Result<(), vk::Result> {
+        let command_buffers = [command_buffer];
+        let submit = vk::SubmitInfo::default().command_buffers(&command_buffers);
+        let _queue_submit_guard = self.shared.queue_submit_lock.lock();
+        unsafe {
+            self.shared
+                .raw
+                .queue_submit(self.shared.raw_queue, &[submit], fence)
+        }
+    }
+
+    /// Waits for wgpu's Vulkan queue to become idle under the queue's host-side serialization
+    /// lock. This is intended only for external command-buffer integration and shutdown paths.
+    ///
+    /// # Safety
+    ///
+    /// The device and its internal queue must still be alive.
+    #[cfg(target_os = "android")]
+    pub unsafe fn wait_external_queue_idle(&self) -> Result<(), vk::Result> {
+        let _queue_submit_guard = self.shared.queue_submit_lock.lock();
+        unsafe { self.shared.raw.queue_wait_idle(self.shared.raw_queue) }
+    }
+
     pub fn enabled_device_extensions(&self) -> &[&'static CStr] {
         &self.shared.enabled_extensions
     }
@@ -3200,14 +3388,32 @@ impl crate::Device for super::Device {
         Ok(super::Buffer {
             raw,
             block: Some(Mutex::new(block)),
+            external_memory: None,
+            external_memory_size: 0,
+            #[cfg(target_os = "android")]
+            ahardware_buffer_ptr: 0,
         })
     }
     unsafe fn destroy_buffer(&self, buffer: super::Buffer) {
         unsafe { self.shared.raw.destroy_buffer(buffer.raw, None) };
+        if let Some(memory) = buffer.external_memory {
+            unsafe { self.shared.raw.free_memory(memory, None) };
+            self.counters
+                .buffer_memory
+                .sub(buffer.external_memory_size as isize);
+        }
         if let Some(block) = buffer.block {
             let block = block.into_inner();
             self.counters.buffer_memory.sub(block.size() as isize);
             unsafe { self.mem_allocator.lock().dealloc(&*self.shared, block) };
+        }
+        #[cfg(target_os = "android")]
+        if buffer.ahardware_buffer_ptr != 0 {
+            unsafe {
+                ndk_sys::AHardwareBuffer_release(
+                    buffer.ahardware_buffer_ptr as *mut ndk_sys::AHardwareBuffer,
+                )
+            };
         }
 
         self.counters.buffers.sub(1);
