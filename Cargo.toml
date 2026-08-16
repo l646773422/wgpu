@@ -103,7 +103,7 @@ document-features = "0.2.11"
 encase = "0.10.0"
 env_logger = "0.11"
 fern = "0.7"
-flume = "0.11"
+flume = "0.12"
 futures-lite = "2"
 glam = "0.29"
 half = { version = "2.5", default-features = false } # We require 2.5 to have `Arbitrary` support.
