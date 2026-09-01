@@ -36,9 +36,19 @@ layout(push_constant) uniform FeatureResidualPushConstants {
 
 const uint LAYOUT_FLAT_1D = 0u;
 const uint LAYOUT_ROW_BLOCK_GRID = 1u;
+const uint LAYOUT_CHANNEL_MAJOR_FLAT_2D = 3u;
 
 uvec3 flat_1d_coords(uint row, uint col) {
     uint linear = row * pc.cols + col;
+    uint frame_idx = linear / pc.values_per_frame;
+    uint pixel_idx = linear % pc.values_per_frame;
+    uint x = pixel_idx % pc.frame_width;
+    uint y = pixel_idx / pc.frame_width;
+    return uvec3(frame_idx, x, y);
+}
+
+uvec3 channel_major_flat_2d_coords(uint row, uint col) {
+    uint linear = col * pc.rows + row;
     uint frame_idx = linear / pc.values_per_frame;
     uint pixel_idx = linear % pc.values_per_frame;
     uint x = pixel_idx % pc.frame_width;
@@ -75,12 +85,16 @@ uvec3 coords_for(uint row, uint col) {
     if (pc.layout_kind == LAYOUT_ROW_BLOCK_GRID) {
         return row_block_coords(row, col);
     }
+    if (pc.layout_kind == LAYOUT_CHANNEL_MAJOR_FLAT_2D) {
+        return channel_major_flat_2d_coords(row, col);
+    }
     return last_channel_flat_coords(row, col);
 }
 
 int sample_signed_u8(uint x, uint y) {
-    float uv_x = (float(x) + 0.5) / float(pc.frame_width);
-    float uv_y = (float(y) + 0.5) / float(pc.frame_height);
+    ivec2 backing_size = textureSize(ycbcr_tex, 0);
+    float uv_x = (float(x) + 0.5) / float(backing_size.x);
+    float uv_y = (float(y) + 0.5) / float(backing_size.y);
     float sampled = textureLod(ycbcr_tex, vec2(uv_x, uv_y), 0.0).g;
     uint byte_val = uint(round(clamp(sampled, 0.0, 1.0) * 255.0));
     return int(byte_val) - 128;
