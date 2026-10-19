@@ -3934,17 +3934,31 @@ impl Device {
         // initiate movement into those buckets, and it can do that by calling
         // "destroy" on all the resources we know about.
 
-        // During these iterations, we discard all errors. We don't care!
-        let trackers = self.trackers.lock();
-        for buffer in trackers.buffers.used_resources() {
-            if let Some(buffer) = Weak::upgrade(buffer) {
-                let _ = buffer.destroy();
-            }
+        // Snapshot live resources before destroying them. Queue writes acquire
+        // snatchable_lock before trackers; Buffer::destroy needs its write side.
+        // Holding trackers during destruction reverses that order and deadlocks
+        // device loss against an in-flight queue write. Strong references keep
+        // the snapshot alive until destruction finishes outside the tracker lock.
+        let (buffers, textures) = {
+            let trackers = self.trackers.lock();
+            let buffers: Vec<_> = trackers
+                .buffers
+                .used_resources()
+                .filter_map(Weak::upgrade)
+                .collect();
+            let textures: Vec<_> = trackers
+                .textures
+                .used_resources()
+                .filter_map(Weak::upgrade)
+                .collect();
+            (buffers, textures)
+        };
+        // Already-destroyed resources are harmless during device loss.
+        for buffer in buffers {
+            let _ = buffer.destroy();
         }
-        for texture in trackers.textures.used_resources() {
-            if let Some(texture) = Weak::upgrade(texture) {
-                let _ = texture.destroy();
-            }
+        for texture in textures {
+            let _ = texture.destroy();
         }
     }
 
