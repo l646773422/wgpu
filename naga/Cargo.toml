@@ -99,7 +99,7 @@ log = "0.4"
 num-traits = { version = "0.2.16", default-features = false }
 once_cell = { workspace = true, features = ["alloc", "race"] }
 strum = { workspace = true, optional = true }
-spirv = { version = "0.3", optional = true }
+spirv = { version = "0.4", optional = true }
 thiserror.workspace = true
 serde = { version = "1.0.219", features = [
     "default",
@@ -125,7 +125,7 @@ itertools.workspace = true
 ron.workspace = true
 rspirv = { version = "0.11", git = "https://github.com/gfx-rs/rspirv", rev = "b969f175d5663258b4891e44b76c1544da9661ab" }
 serde = { workspace = true, features = ["default", "derive"] }
-spirv = { version = "0.3", features = ["deserialize"] }
+spirv = { version = "0.4", features = ["deserialize"] }
 toml = "0.8"
 walkdir.workspace = true
 
